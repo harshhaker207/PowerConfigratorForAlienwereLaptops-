@@ -32,20 +32,27 @@ static bool g_isPerformanceMode = false;
 
 int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int nCmdShow) {
     (void)hPrevInstance;
-    (void)lpCmdLine;
+
+    std::wstring cmd = lpCmdLine ? lpCmdLine : L"";
+    std::transform(cmd.begin(), cmd.end(), cmd.begin(), ::towlower);
+    bool isCliLedCmd = (cmd.find(L"leds-off") != std::wstring::npos || cmd.find(L"ledsoff") != std::wstring::npos ||
+                        cmd.find(L"leds-on") != std::wstring::npos || cmd.find(L"ledson") != std::wstring::npos ||
+                        cmd.find(L"leds-restore") != std::wstring::npos ||
+                        cmd.find(L"leds-rainbow") != std::wstring::npos || cmd.find(L"rainbow") != std::wstring::npos ||
+                        cmd.find(L"leds-breathing") != std::wstring::npos || cmd.find(L"breathing") != std::wstring::npos);
+    bool startMinimized = (cmd.find(L"--minimized") != std::wstring::npos || cmd.find(L"-minimized") != std::wstring::npos);
 
     // Check for admin rights
     if (!IsAdmin()) {
-        // Re-launch as admin with proper executable path
         wchar_t szExePath[MAX_PATH];
         if (GetModuleFileNameW(nullptr, szExePath, MAX_PATH)) {
             SHELLEXECUTEINFO sei{};
             sei.cbSize = sizeof(sei);
-            sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+            sei.fMask = 0;
             sei.lpVerb = L"runas";
             sei.lpFile = szExePath;
             sei.lpParameters = lpCmdLine;
-            sei.nShow = nCmdShow;
+            sei.nShow = startMinimized ? SW_HIDE : nCmdShow;
             if (ShellExecuteEx(&sei)) {
                 return 0;
             }
@@ -54,26 +61,25 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmd
         return 1;
     }
 
-    // Terminate any previous instance if running
-    HWND existing = FindWindowW(L"PowerConfiguratorWindow", nullptr);
-    if (existing) {
-        DWORD pid = 0;
-        GetWindowThreadProcessId(existing, &pid);
-        if (pid != 0 && pid != GetCurrentProcessId()) {
-            HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
-            if (hProc) {
-                TerminateProcess(hProc, 0);
-                CloseHandle(hProc);
-                Sleep(400);
+    // Graceful single-instance activation (never TerminateProcess, which leaves ghost tray icons!)
+    HANDLE hMutex = nullptr;
+    if (!isCliLedCmd) {
+        hMutex = CreateMutexW(nullptr, TRUE, L"Global\\PowerConfiguratorMutex");
+        if (GetLastError() == ERROR_ALREADY_EXISTS) {
+            HWND existing = FindWindowW(L"PowerConfiguratorWindow", nullptr);
+            if (existing) {
+                PostMessageW(existing, WM_APP + 2 /* WM_APP_SHOW_EXISTING */, 0, 0);
+                SetForegroundWindow(existing);
             }
+            if (hMutex) CloseHandle(hMutex);
+            return 0;
         }
     }
 
-    HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Global\\PowerConfiguratorMutex");
-
-    // Initialize COM for WMI
+    // Initialize COM (STA on UI thread for Shell/Common Dialogs; Monitor runs its own MTA worker thread)
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(hr)) {
+        if (hMutex) CloseHandle(hMutex);
         MessageBoxW(nullptr, L"Failed to initialize COM.", L"Power Configurator", MB_ICONERROR | MB_OK);
         return 1;
     }
@@ -90,6 +96,36 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmd
         nullptr
     );
 
+    auto logCallback = [](const std::wstring& msg) {
+#ifdef _DEBUG
+        OutputDebugStringW((msg + L"\n").c_str());
+#else
+        (void)msg;
+#endif
+    };
+
+    // Headless CLI LED commands — fast path without touching or killing any running tray daemon
+    if (isCliLedCmd) {
+        WindowsPowerManager winPowerMgr;
+        LedManager ledMgr;
+        winPowerMgr.Initialize(logCallback);
+        ledMgr.Initialize(logCallback, &winPowerMgr);
+
+        if (cmd.find(L"leds-off") != std::wstring::npos || cmd.find(L"ledsoff") != std::wstring::npos) {
+            ledMgr.TurnOffAllLeds();
+        } else if (cmd.find(L"leds-on") != std::wstring::npos || cmd.find(L"ledson") != std::wstring::npos || cmd.find(L"leds-restore") != std::wstring::npos) {
+            ledMgr.TurnOnAllLeds(LedColor(0, 180, 255), LedEffect::Static);
+        } else if (cmd.find(L"leds-rainbow") != std::wstring::npos || cmd.find(L"rainbow") != std::wstring::npos) {
+            ledMgr.SetZoneEffect(LightingZone::All, LedEffect::Rainbow, LedColor(0, 180, 255));
+        } else if (cmd.find(L"leds-breathing") != std::wstring::npos || cmd.find(L"breathing") != std::wstring::npos) {
+            ledMgr.SetZoneEffect(LightingZone::All, LedEffect::Breathing, LedColor(0, 180, 255));
+        }
+
+        ledMgr.Shutdown();
+        CoUninitialize();
+        return 0;
+    }
+
     // Create managers
     PowerManager powerMgr;
     GpuManager gpuMgr;
@@ -101,7 +137,6 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmd
     FanManager fanMgr;
     Monitor monitor;
 
-    // Store globals for callbacks
     g_powerMgr = &powerMgr;
     g_gpuMgr = &gpuMgr;
     g_cpuMgr = &cpuMgr;
@@ -112,11 +147,6 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmd
     g_fanMgr = &fanMgr;
     g_monitor = &monitor;
 
-    // Initialize all managers
-    auto logCallback = [](const std::wstring& msg) {
-        OutputDebugStringW((msg + L"\n").c_str());
-    };
-
     powerMgr.Initialize(logCallback);
     gpuMgr.Initialize(logCallback);
     cpuMgr.Initialize(logCallback);
@@ -126,87 +156,37 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmd
     ledMgr.Initialize(logCallback, &winPowerMgr);
     fanMgr.Initialize(logCallback, &cpuMgr, &gpuMgr, &winPowerMgr);
 
-    // Support headless CLI switches (e.g. for shortcuts or testing)
-    std::wstring cmd = lpCmdLine ? lpCmdLine : L"";
-    std::transform(cmd.begin(), cmd.end(), cmd.begin(), ::towlower);
-    if (cmd.find(L"leds-off") != std::wstring::npos || cmd.find(L"ledsoff") != std::wstring::npos) {
-        ledMgr.TurnOffAllLeds();
-        ledMgr.Shutdown();
-        CoUninitialize();
-        return 0;
-    }
-    if (cmd.find(L"leds-on") != std::wstring::npos || cmd.find(L"ledson") != std::wstring::npos || cmd.find(L"leds-restore") != std::wstring::npos) {
-        ledMgr.TurnOnAllLeds(LedColor(0, 180, 255), LedEffect::Static);
-        ledMgr.Shutdown();
-        CoUninitialize();
-        return 0;
-    }
-    if (cmd.find(L"leds-rainbow") != std::wstring::npos || cmd.find(L"rainbow") != std::wstring::npos) {
-        ledMgr.SetZoneEffect(LightingZone::All, LedEffect::Rainbow, LedColor(0, 180, 255));
-        ledMgr.Shutdown();
-        CoUninitialize();
-        return 0;
-    }
-    if (cmd.find(L"leds-breathing") != std::wstring::npos || cmd.find(L"breathing") != std::wstring::npos) {
-        ledMgr.SetZoneEffect(LightingZone::All, LedEffect::Breathing, LedColor(0, 180, 255));
-        ledMgr.Shutdown();
-        CoUninitialize();
-        return 0;
-    }
-
     // Create UI
     UI ui;
     g_uiPtr = &ui;
 
-    // Set up profile change callback
+    // Set up profile change callback (UI::OnProfileChanged coordinates single-pass hardware application)
     powerMgr.SetProfileChangedCallback([](ProfileType type) {
-        // Apply all settings when profile changes
         ProfileSettings& profile = (type == ProfileType::Performance) ?
             g_powerMgr->GetPerformanceProfileMutable() : g_powerMgr->GetBatteryProfileMutable();
 
-        // 1. Apply Windows power settings
         g_winPowerMgr->ApplyProfileSettings(profile);
 
-        // 2. Apply GPU power limit
         if (g_gpuMgr->IsAvailable()) {
             g_gpuMgr->SetPowerLimitMw(profile.gpuPowerLimitMw);
         }
 
-        // 3. Apply display refresh rate
         if (profile.autoRefreshRate) {
             g_displayMgr->ApplyRefreshRateForProfile(profile.isBatteryProfile, profile.refreshRateHz);
         } else {
             g_displayMgr->SetRefreshRate(profile.refreshRateHz);
         }
 
-        // 4. Apply GPU mode (Optimus/MUX)
-        GpuMode targetMode = (type == ProfileType::Performance) ?
-            GpuMode::Hybrid : GpuMode::IntegratedOnly;
-        g_optimusMgr->SetGpuMode(targetMode);
-
-        // 5. Apply LED control
-        if (type == ProfileType::Battery) {
-            g_ledMgr->ApplyBatteryMode();
-        } else {
-            g_ledMgr->ApplyPerformanceMode();
-        }
-
-        // 6. Apply fan settings (Quiet & Balanced: DO NOT ramp up fans to 100% on AC!)
-        if (type == ProfileType::Performance) {
-            g_fanMgr->ApplyPreset(FanPreset::Balanced);
-        } else {
-            g_fanMgr->ApplyPreset(FanPreset::Silent);
-        }
-
         if (g_uiPtr) {
             g_uiPtr->OnProfileChanged(type);
         }
+        if (g_monitor) {
+            g_monitor->NotifyDisplayOrPowerChanged();
+        }
     });
 
-    // Detect initial power source and immediately apply corresponding profile
+    // Detect initial power source state before UI loads persisted user settings
     powerMgr.RefreshAcStatus();
-    ProfileType initialProfile = powerMgr.IsOnAcPower() ? ProfileType::Performance : ProfileType::Battery;
-    powerMgr.ApplyProfile(initialProfile);
 
     // Create monitor with UI message notification
     monitor.Initialize(&powerMgr, &gpuMgr, &cpuMgr, &displayMgr, &winPowerMgr,
@@ -218,8 +198,11 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmd
         },
         logCallback);
 
-    if (!ui.Initialize(hInstance, nCmdShow, &powerMgr, &gpuMgr, &cpuMgr, &displayMgr,
+    int initialShow = startMinimized ? SW_HIDE : nCmdShow;
+    if (!ui.Initialize(hInstance, initialShow, &powerMgr, &gpuMgr, &cpuMgr, &displayMgr,
                        &winPowerMgr, &optimusMgr, &ledMgr, &fanMgr, &monitor)) {
+        if (hMutex) CloseHandle(hMutex);
+        CoUninitialize();
         MessageBoxW(nullptr, L"Failed to create UI.", L"Power Configurator", MB_ICONERROR | MB_OK);
         return 1;
     }
@@ -247,7 +230,7 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmd
     optimusMgr.Shutdown();
     powerMgr.Shutdown();
     CoUninitialize();
-    CloseHandle(hMutex);
+    if (hMutex) CloseHandle(hMutex);
 
     // Clear globals
     g_powerMgr = nullptr;

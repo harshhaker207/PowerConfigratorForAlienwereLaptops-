@@ -78,6 +78,7 @@ target_link_libraries(PowerConfigurator
     ${COMDLG32}
     ${DWMAPI}
     ${UXTHEME}
+    gdiplus
     winmm
 )
 

@@ -36,12 +36,17 @@ bool ApplyModernWindowStyle(HWND hwnd);
 // All colors now come from Theme::Tokens() — no hardcoded palette here.
 // ============================================================================
 void FillRoundedRect(HDC hdc, RECT rect, int radius, COLORREF fillColor, COLORREF borderColor, int borderWidth = 1);
+void FillRoundedRectAlpha(HDC hdc, RECT rect, int radius, COLORREF fillColor, BYTE fillAlpha, COLORREF borderColor, BYTE borderAlpha = 255, float borderWidth = 1.0f);
 
-void DrawModernButton(HDC hdc, RECT rect, const wchar_t* text, bool isHovered, bool isPressed, bool isAccent, COLORREF accentColor);
+void DrawModernButton(HDC hdc, RECT rect, const wchar_t* text, bool isHovered, bool isPressed, bool isAccent, COLORREF accentColor, bool isSolidCTA = false);
 
 void DrawModernPillToggle(HDC hdc, RECT rect, const wchar_t* leftText, const wchar_t* rightText, bool isRightSelected, COLORREF accentColor);
 
+void DrawToggleSwitch(HDC hdc, RECT switchRect, bool isChecked, bool isHovered, COLORREF accentColor);
+
 void DrawProgressBar(HDC hdc, RECT rect, double percent, COLORREF barColor, COLORREF bgColor);
+
+void DrawRadialGauge(HDC hdc, RECT rect, double percent, COLORREF arcColor, COLORREF trackColor);
 
 void DrawStatusBadge(HDC hdc, RECT rect, const wchar_t* text, COLORREF dotColor, COLORREF badgeBg, COLORREF textColor);
 
@@ -49,7 +54,7 @@ void DrawModernCard(HDC hdc, RECT rect, const wchar_t* title = nullptr, bool isH
 
 void DrawTelemetryMetric(HDC hdc, RECT rect, const wchar_t* label, const wchar_t* value, const wchar_t* unit, COLORREF accentColor);
 
-void DrawModernSectionHeader(HDC hdc, RECT rect, const wchar_t* title, const wchar_t* icon = nullptr, COLORREF accentColor = 0);
+void DrawModernSectionHeader(HDC hdc, RECT rect, const wchar_t* title, const wchar_t* subtitle = nullptr, COLORREF accentColor = 0);
 
 // Cyberpunk-specific effects
 void DrawScanlines(HDC hdc, RECT rect, const Theme::ThemeTokens& tokens);

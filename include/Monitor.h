@@ -4,6 +4,7 @@
 #include <atomic>
 #include <thread>
 #include <mutex>
+#include <condition_variable>
 
 class PowerManager;
 class GpuManager;
@@ -31,8 +32,12 @@ public:
     // Thread-safe fetch of latest metrics
     SystemMetrics GetLatestMetrics() const;
 
-    // Force an immediate update
+    // Wake worker thread for an immediate asynchronous collection
     void UpdateOnce();
+
+    // Pause heavy UI polling while hidden to system tray (0% idle CPU)
+    void SetUiVisible(bool visible);
+    void NotifyDisplayOrPowerChanged() { m_staticDirty.store(true); UpdateOnce(); }
 
 private:
     void Run();
@@ -53,7 +58,12 @@ private:
     mutable std::mutex m_metricsMutex;
     SystemMetrics m_lastMetrics;
 
+    std::mutex m_cvMutex;
+    std::condition_variable m_cv;
     std::atomic<bool> m_running{false};
+    std::atomic<bool> m_wakeRequested{false};
+    std::atomic<bool> m_uiVisible{true};
+    std::atomic<bool> m_staticDirty{true};
     std::thread m_thread;
     std::chrono::milliseconds m_interval{1000};
 };

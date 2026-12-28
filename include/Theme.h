@@ -138,6 +138,8 @@ struct ThemeTokens {
 void              Init();                       // create default-theme GDI cache
 void              Shutdown();                   // release cached brushes/pens/fonts
 void              SetTheme(HWND hwnd, ThemeId id);      // swap tokens, flush cache, InvalidateRect
+void              SetDpi(int dpiY);             // set active window DPI for accurate font & primitive scaling
+int               CurrentDpi();
 ThemeId           Current();
 const ThemeTokens& Tokens();
 const ThemeMetrics& Metrics();

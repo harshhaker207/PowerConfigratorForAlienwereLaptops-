@@ -17,6 +17,7 @@
 #define IDC_BTN_CLOSE           1004      // Borderless window close button (top-right of grab bar)
 #define IDC_BTN_COMPACT         1005      // Compact/normal mode toggle
 #define IDC_BTN_THEME_CYCLE     1006      // Cycle UI theme (Cyberpunk, Stealth, Spectrum, etc.)
+#define IDC_BTN_PIN             1007      // Always-on-top pin toggle in Mini Mode
 
 // ===== CPU Power =====
 #define IDC_SLIDER_CPU          1010
@@ -108,6 +109,7 @@
 // Custom messages
 #define WM_TRAYICON             (WM_USER + 1)
 #define WM_APP_METRICS_UPDATED  (WM_APP + 1)
+#define WM_APP_SHOW_EXISTING    (WM_APP + 2)
 
 // Forward declarations
 class PowerManager;
@@ -237,8 +239,13 @@ struct Layout {
     RECT rBtnThemeSwatches[5] = {0};
 
     // Header buttons (Chrome)
+    RECT rHeaderBar = {0};
+    RECT rBrandTitle = {0};
+    RECT rBrandSubtitle = {0};
     RECT rBtnTheme = {0};
     RECT rBtnCompact = {0};
+    RECT rBtnPin = {0};
+    RECT rLedPreview = {0};
 
     // Responsive mode flag
     bool isTwoColumn = false;
@@ -311,6 +318,8 @@ private:
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK ButtonSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData);
     static LRESULT CALLBACK CheckboxSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData);
+    static LRESULT CALLBACK ComboSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData);
+    static LRESULT CALLBACK SliderSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData);
     LRESULT WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     bool RegisterWindowClass(HINSTANCE hInstance);
     bool CreateMainWindow(HINSTANCE hInstance, int nCmdShow);
@@ -402,6 +411,20 @@ private:
 
     // Drawing helpers - Modern Alienware visual design
     void DrawCard(HDC hdc, RECT rect, const wchar_t* title, const wchar_t* value, const wchar_t* unit, COLORREF accentColor, bool isHovered = false);
+    void DrawTelemetryCard(HDC hdc, const RECT& rect, const wchar_t* title, const wchar_t* badgeText,
+                           const wchar_t* heroValue, double gaugePercent, COLORREF accentColor,
+                           const wchar_t* row1Key, const wchar_t* row1Val,
+                           const wchar_t* row2Key, const wchar_t* row2Val,
+                           const wchar_t* row3Key, const wchar_t* row3Val, bool isHovered);
+    void RefreshFonts();
+    void LoadPreWindowSettings();
+    void EnsureBackbuffer(HDC refDC, int width, int height);
+    void ReleaseBackbuffer();
+    HICON CreateProceduralAppIcon(int sizePx);
+    RECT LayoutToClient(RECT r) const;
+    COLORREF GetLedPresetColor(int index) const;
+    bool IsStartupTaskRegistered() const;
+    void UpdateApplyButtonState();
     void AddTooltip(HWND hwndCtl, const wchar_t* text);
     void DrawDarkBackground(HDC hdc, RECT rect);
     void DrawGpuModeCard(HDC hdc, RECT rect);
@@ -542,6 +565,7 @@ private:
     HWND m_btnClose = nullptr;
     HWND m_btnCompact = nullptr;
     HWND m_btnTheme = nullptr;
+    HWND m_btnPin = nullptr;
 
     HWND m_hwndTooltip = nullptr;
 
@@ -549,6 +573,7 @@ private:
     int m_currentLedSpeed = 7;
     int m_hoveredCard = -1; // -1 = none, 0 = CPU, 1 = GPU, 2 = Power, 3 = Fan
     HWND m_hoveredButton = nullptr;
+    HWND m_hoveredCombo = nullptr;
     FanPreset m_activeFanPreset = FanPreset::Balanced;
 
     COLORREF m_customLedColor = 0; // Initialized from theme tokens in Initialize()
@@ -592,9 +617,22 @@ private:
     // Current values for display
     int m_currentCpuWatts = 45;
     int m_currentGpuWatts = 80;
+    int m_appliedCpuWatts = 45;
+    int m_appliedGpuWatts = 80;
     int m_currentFanPercent = 0;
     int m_currentFan1Rpm = 0;
     int m_currentFan2Rpm = 0;
+
+    // GDI+ & Persistent Offscreen Backbuffer
+    ULONG_PTR m_gdiplusToken = 0;
+    bool m_isShutDown = false;
+    HICON m_appIconBig = nullptr;
+    HICON m_appIconSmall = nullptr;
+    HDC m_backDC = nullptr;
+    HBITMAP m_backBmp = nullptr;
+    HGDIOBJ m_backOldBmp = nullptr;
+    int m_backW = 0;
+    int m_backH = 0;
 
     // Cached GDI resources (replaced by Theme::Brush()/Pen()/Font() — only
     // transient brushes/pens for one-off drawing remain here)

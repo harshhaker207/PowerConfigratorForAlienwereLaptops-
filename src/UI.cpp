@@ -12,24 +12,131 @@
 #include "Monitor.h"
 #include "AudioVisualizer.h"
 #include "ScreenAmbient.h"
+#include <windowsx.h>
+#include <uxtheme.h>
+#include <algorithm>
+#include <objidl.h>
+using std::min;
+using std::max;
+#pragma warning(push)
+#pragma warning(disable: 4458)
+#include <gdiplus.h>
+#pragma warning(pop)
 #include <shellapi.h>
 #include <strsafe.h>
-#include <algorithm>
+#include <cmath>
 
 #pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "uxtheme.lib")
+#pragma comment(lib, "gdiplus.lib")
 
 static UI* g_uiInstance = nullptr;
-
-// Static message ID for TaskbarCreated (re-register tray icon after Explorer restart)
 static UINT s_msgTaskbarCreated = 0;
+
+static constexpr int kCompactLogicalW = 356;
+static constexpr int kCompactLogicalH = 152;
+static constexpr int kWindowLogicalW  = 1080;
+static constexpr int kWindowLogicalH  = 780;
 
 UI::UI() = default;
 
-// Forward declaration for DPI change handling
-static void OnDpiChanged(HWND hwnd, UINT dpi);
-
 UI::~UI() {
     Shutdown();
+}
+
+HICON UI::CreateProceduralAppIcon(int sizePx) {
+    BITMAPV5HEADER bi{};
+    bi.bV5Size = sizeof(BITMAPV5HEADER);
+    bi.bV5Width = sizePx;
+    bi.bV5Height = -sizePx; // top-down
+    bi.bV5Planes = 1;
+    bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask   = 0x00FF0000;
+    bi.bV5GreenMask = 0x0000FF00;
+    bi.bV5BlueMask  = 0x000000FF;
+    bi.bV5AlphaMask = 0xFF000000;
+
+    HDC screenDC = GetDC(nullptr);
+    void* bits = nullptr;
+    HBITMAP hColor = CreateDIBSection(screenDC, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, screenDC);
+    if (!hColor || !bits) return nullptr;
+
+    memset(bits, 0, static_cast<size_t>(sizePx * sizePx * 4));
+
+    {
+        Gdiplus::Bitmap bmp(sizePx, sizePx, sizePx * 4, PixelFormat32bppARGB, static_cast<BYTE*>(bits));
+        Gdiplus::Graphics g(&bmp);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+
+        float s = static_cast<float>(sizePx);
+        float pad = s * 0.06f;
+        float rad = s * 0.24f;
+        float w = s - pad * 2.0f;
+        float d = rad * 2.0f;
+
+        Gdiplus::GraphicsPath bgPath;
+        bgPath.AddArc(pad, pad, d, d, 180.0f, 90.0f);
+        bgPath.AddArc(pad + w - d, pad, d, d, 270.0f, 90.0f);
+        bgPath.AddArc(pad + w - d, pad + w - d, d, d, 0.0f, 90.0f);
+        bgPath.AddArc(pad, pad + w - d, d, d, 90.0f, 90.0f);
+        bgPath.CloseFigure();
+
+        Gdiplus::LinearGradientBrush bgBrush(
+            Gdiplus::PointF(0.0f, 0.0f), Gdiplus::PointF(s, s),
+            Gdiplus::Color(255, 16, 22, 34), Gdiplus::Color(255, 10, 14, 22));
+        g.FillPath(&bgBrush, &bgPath);
+
+        Gdiplus::Pen borderPen(Gdiplus::Color(240, 0, 210, 255), (std::max)(1.2f, s * 0.055f));
+        g.DrawPath(&borderPen, &bgPath);
+
+        // Crisp Cryo-Cyan lightning bolt emblem
+        Gdiplus::PointF bolt[6] = {
+            Gdiplus::PointF(s * 0.56f, s * 0.18f),
+            Gdiplus::PointF(s * 0.28f, s * 0.53f),
+            Gdiplus::PointF(s * 0.48f, s * 0.53f),
+            Gdiplus::PointF(s * 0.42f, s * 0.82f),
+            Gdiplus::PointF(s * 0.72f, s * 0.46f),
+            Gdiplus::PointF(s * 0.52f, s * 0.46f)
+        };
+        Gdiplus::SolidBrush boltBrush(Gdiplus::Color(255, 0, 224, 255));
+        g.FillPolygon(&boltBrush, bolt, 6);
+    }
+
+    HBITMAP hMask = CreateBitmap(sizePx, sizePx, 1, 1, nullptr);
+    ICONINFO ii{};
+    ii.fIcon = TRUE;
+    ii.hbmMask = hMask;
+    ii.hbmColor = hColor;
+    HICON hIcon = CreateIconIndirect(&ii);
+
+    DeleteObject(hColor);
+    DeleteObject(hMask);
+    return hIcon;
+}
+
+void UI::LoadPreWindowSettings() {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\PowerConfigurator", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+        DWORD val = 0;
+        DWORD size = sizeof(val);
+        if (RegQueryValueExW(hKey, Theme::ThemeRegKey(), nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS) {
+            if (val <= static_cast<DWORD>(Theme::ThemeId::Legacy)) {
+                Theme::SetTheme(nullptr, static_cast<Theme::ThemeId>(val));
+            }
+        }
+        size = sizeof(val);
+        if (RegQueryValueExW(hKey, L"WidgetCompact", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS) {
+            m_compactMode = (val != 0);
+        }
+        size = sizeof(val);
+        if (RegQueryValueExW(hKey, L"WidgetAlwaysOnTop", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS) {
+            m_alwaysOnTop = (val != 0);
+        }
+        RegCloseKey(hKey);
+    }
 }
 
 bool UI::Initialize(HINSTANCE hInstance, int nCmdShow,
@@ -47,37 +154,35 @@ bool UI::Initialize(HINSTANCE hInstance, int nCmdShow,
     m_ledMgr = ledMgr;
     m_fanMgr = fanMgr;
     m_monitor = monitor;
+    m_isShutDown = false;
 
-    // B-03: Per-monitor v2 DPI awareness
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    Gdiplus::GdiplusStartupInput gdipIn;
+    Gdiplus::GdiplusStartup(&m_gdiplusToken, &gdipIn, nullptr);
 
     HDC hdc = GetDC(nullptr);
     m_dpiX = GetDeviceCaps(hdc, LOGPIXELSX);
     m_dpiY = GetDeviceCaps(hdc, LOGPIXELSY);
     ReleaseDC(nullptr, hdc);
 
-    // Initialize Theme engine (Legacy default for Phase 1 pixel-identity, will be overridden by LoadSettings)
+    Theme::SetDpi(m_dpiY);
     Theme::Init();
+    LoadPreWindowSettings(); // Pre-load theme & compact mode before window/font creation
 
-    // Initialize custom LED colors from theme tokens (replaces hardcoded RGB)
     const auto& tokens = Theme::Tokens();
-    m_customLedColor = tokens.accentLed;
-    m_customSecColor = tokens.accentInfo;
+    m_customLedColor = RGB(0, 180, 255);
+    m_customSecColor = tokens.accentSecondary;
 
-    // B-05: Register TaskbarCreated message for tray icon resilience
     s_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
     INITCOMMONCONTROLSEX icc{};
     icc.dwSize = sizeof(icc);
-    icc.dwICC = ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS | ICC_HOTKEY_CLASS | ICC_UPDOWN_CLASS | ICC_LINK_CLASS | ICC_BAR_CLASSES;
+    icc.dwICC = ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS | ICC_BAR_CLASSES;
     InitCommonControlsEx(&icc);
 
-    // Cached GDI resources now come from Theme::Brush()/Pen() - legacy brushes removed.
-    // Kept only for one-off drawing that hasn't been fully migrated yet.
-    m_hBgBrush = nullptr;
-    m_hCardBrush = nullptr;
-    m_hCardHoverBrush = nullptr;
-    m_hCardBorderPen = nullptr;
+    m_appIconBig   = CreateProceduralAppIcon(64);
+    m_appIconSmall = CreateProceduralAppIcon(32);
 
     if (!RegisterWindowClass(hInstance)) return false;
     if (!CreateMainWindow(hInstance, nCmdShow)) return false;
@@ -85,70 +190,84 @@ bool UI::Initialize(HINSTANCE hInstance, int nCmdShow,
     CreateControls();
     CreateTrayIcon();
 
-    m_isPerformanceMode = (m_powerMgr && m_powerMgr->GetCurrentProfileType() == ProfileType::Performance);
-    UpdateProfileToggle(m_powerMgr ? m_powerMgr->GetCurrentProfileType() : ProfileType::Battery);
-
+    // Load persisted profiles, sliders, fan/LED/power preferences before applying initial hardware state
     LoadSettings();
 
-    // §15: Apply loaded borderless widget state (compact mode, always-on-top)
-    if (m_compactMode) {
-        if (m_btnCompact) {
-            SendMessage(m_btnCompact, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"EXPAND"));
-        }
-        RECT client;
-        GetClientRect(m_hwnd, &client);
-        int newWidth = ScaleX(340);
-        int newHeight = ScaleY(138);
-        SetWindowPos(m_hwnd, nullptr, 0, 0, newWidth, newHeight, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-        const auto& metrics = Theme::ScaledMetrics(m_dpiX);
-        m_layout = Layout::Compute(newWidth, newHeight, metrics, true, m_dpiX);
-        LayoutControls();
-        InvalidateRect(m_hwnd, nullptr, TRUE);
-    }
-    if (m_alwaysOnTop) {
-        SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    }
-
+    bool startOnAc = (m_powerMgr && m_powerMgr->IsOnAcPower());
+    m_isPerformanceMode = startOnAc;
     if (m_powerMgr) {
-        const ProfileSettings& profile = m_isPerformanceMode ?
-            m_powerMgr->GetPerformanceProfile() : m_powerMgr->GetBatteryProfile();
-        UpdateSlidersFromProfile(profile);
-        UpdateRefreshRateControls(profile);
-        UpdateWindowsPowerControls(profile);
-
-        ApplyCpuPowerSettings(profile.cpuPl1Watts);
-        ApplyGpuPowerSettings(profile.gpuPowerLimitMw / 1000);
-        OnFanPreset(m_isPerformanceMode ? FanPreset::Cool : FanPreset::Silent);
+        m_powerMgr->ApplyProfile(m_isPerformanceMode ? ProfileType::Performance : ProfileType::Battery);
     }
 
     if (m_monitor) {
+        m_monitor->SetUiVisible(nCmdShow != SW_HIDE);
         m_monitor->Start();
     }
 
     return true;
 }
 
+void UI::EnsureBackbuffer(HDC refDC, int width, int height) {
+    if (width <= 0 || height <= 0) return;
+    if (m_backDC && m_backBmp && m_backW == width && m_backH == height) return;
+
+    ReleaseBackbuffer();
+    m_backDC = CreateCompatibleDC(refDC);
+    m_backBmp = CreateCompatibleBitmap(refDC, width, height);
+    m_backOldBmp = SelectObject(m_backDC, m_backBmp);
+    m_backW = width;
+    m_backH = height;
+}
+
+void UI::ReleaseBackbuffer() {
+    if (m_backDC) {
+        if (m_backOldBmp) {
+            SelectObject(m_backDC, m_backOldBmp);
+            m_backOldBmp = nullptr;
+        }
+        if (m_backBmp) {
+            DeleteObject(m_backBmp);
+            m_backBmp = nullptr;
+        }
+        DeleteDC(m_backDC);
+        m_backDC = nullptr;
+    }
+    m_backW = 0;
+    m_backH = 0;
+}
+
 void UI::Shutdown() {
+    if (m_isShutDown) return;
+    m_isShutDown = true;
+
+    SaveSettings();
     DestroyTrayIcon();
+
     if (m_monitor) {
         m_monitor->Stop();
     }
 
-    // Clean up legacy GDI resources
-    if (m_fontLarge) { DeleteObject(m_fontLarge); m_fontLarge = nullptr; }
+    ReleaseBackbuffer();
+
     if (m_hCardHoverBrush) { DeleteObject(m_hCardHoverBrush); m_hCardHoverBrush = nullptr; }
-    if (m_hCardBorderPen) { DeleteObject(m_hCardBorderPen); m_hCardBorderPen = nullptr; }
+    if (m_hCardBorderPen)  { DeleteObject(m_hCardBorderPen);  m_hCardBorderPen = nullptr; }
 
-    // Clean up Theme engine GDI cache
+    if (m_appIconBig)   { DestroyIcon(m_appIconBig);   m_appIconBig = nullptr; }
+    if (m_appIconSmall) { DestroyIcon(m_appIconSmall); m_appIconSmall = nullptr; }
+
+    // Theme::Shutdown owns all cached HFONTs (including m_fontLarge) — no double-free!
     Theme::Shutdown();
+    m_fontTitle = m_fontSemi = m_fontNormal = m_fontSmall = m_fontLarge = m_fontMonospace = nullptr;
 
-    SaveSettings();
+    if (m_gdiplusToken) {
+        Gdiplus::GdiplusShutdown(m_gdiplusToken);
+        m_gdiplusToken = 0;
+    }
 }
 
 int UI::RunMessageLoop() {
     MSG msg{};
     while (GetMessage(&msg, nullptr, 0, 0)) {
-        // B-02: IsDialogMessage for keyboard navigation (Tab, Enter, Escape, arrow keys)
         if (!IsDialogMessage(m_hwnd, &msg)) {
             TranslateMessage(&msg);
             DispatchMessage(&msg);
@@ -159,29 +278,49 @@ int UI::RunMessageLoop() {
 
 bool UI::RegisterWindowClass(HINSTANCE hInstance) {
     WNDCLASSEXW wcex{};
-    wcex.cbSize = sizeof(WNDCLASSEX);
+    wcex.cbSize = sizeof(WNDCLASSEXW);
     wcex.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wcex.lpfnWndProc = StaticWndProc;
     wcex.cbClsExtra = 0;
-    wcex.cbWndExtra = sizeof(long);
+    wcex.cbWndExtra = sizeof(LONG_PTR);
     wcex.hInstance = hInstance;
-    wcex.hIcon = LoadIcon(hInstance, MAKEINTRESOURCE(101));
-    if (!wcex.hIcon) wcex.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
+    wcex.hIcon = m_appIconBig ? m_appIconBig : LoadIcon(nullptr, IDI_APPLICATION);
     wcex.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    // Background brush comes from Theme engine at runtime; null here to avoid
-    // double-erase since we double-buffer in WM_PAINT and return 1 from WM_ERASEBKGND.
     wcex.hbrBackground = nullptr;
     wcex.lpszMenuName = nullptr;
     wcex.lpszClassName = L"PowerConfiguratorWindow";
-    wcex.hIconSm = LoadIcon(hInstance, MAKEINTRESOURCE(101));
-    if (!wcex.hIconSm) wcex.hIconSm = LoadIcon(nullptr, IDI_APPLICATION);
+    wcex.hIconSm = m_appIconSmall ? m_appIconSmall : LoadIcon(nullptr, IDI_APPLICATION);
 
     return RegisterClassExW(&wcex) != 0;
+}
+
+RECT UI::LayoutToClient(RECT r) const {
+    if (!m_compactMode && m_scrollY != 0) {
+        OffsetRect(&r, 0, -m_scrollY);
+    }
+    return r;
+}
+
+COLORREF UI::GetLedPresetColor(int index) const {
+    switch (index) {
+        case 0: return RGB(0, 180, 255);   // Alien Cyan
+        case 1: return RGB(0, 64, 255);    // Deep Blue
+        case 2: return RGB(255, 0, 51);    // Neon Red
+        case 3: return RGB(0, 255, 102);   // Emerald Green
+        case 4: return RGB(255, 0, 128);   // Cyber Magenta
+        case 5: return RGB(255, 204, 0);   // Solar Yellow
+        case 6: return RGB(255, 102, 0);   // Amber Orange
+        case 7: return RGB(255, 255, 255); // Pure White
+        case 8: return m_customLedColor;   // Custom RGB
+        default: return RGB(0, 180, 255);
+    }
 }
 
 LRESULT CALLBACK UI::ButtonSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR /*uIdSubclass*/, DWORD_PTR dwRefData) {
     UI* pUi = reinterpret_cast<UI*>(dwRefData);
     switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
         case WM_MOUSEMOVE: {
             if (pUi && pUi->m_hoveredButton != hwnd) {
                 HWND oldHover = pUi->m_hoveredButton;
@@ -216,49 +355,41 @@ LRESULT CALLBACK UI::CheckboxSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             HDC hdc = BeginPaint(hwnd, &ps);
             RECT rc;
             GetClientRect(hwnd, &rc);
+            int w = rc.right - rc.left;
+            int h = rc.bottom - rc.top;
 
             HDC memDC = CreateCompatibleDC(hdc);
-            HBITMAP memBmp = CreateCompatibleBitmap(hdc, rc.right - rc.left, rc.bottom - rc.top);
+            HBITMAP memBmp = CreateCompatibleBitmap(hdc, (std::max)(1, w), (std::max)(1, h));
             HGDIOBJ oldBmp = SelectObject(memDC, memBmp);
 
             const auto& tokens = Theme::Tokens();
-
-            // Background of checkbox matches container
-            COLORREF bg = (pUi && (hwnd == pUi->m_chkAutoPower || hwnd == pUi->m_chkStartup)) ?
-                          tokens.bgWindow : tokens.bgCard;
+            bool onHeader = (pUi && (hwnd == pUi->m_chkAutoPower || hwnd == pUi->m_chkStartup));
+            COLORREF bg = onHeader ? tokens.bgWindow : tokens.bgCard;
             FillRect(memDC, &rc, Theme::Brush(bg));
 
             bool isChecked = (SendMessage(hwnd, BM_GETCHECK, 0, 0) == BST_CHECKED);
             bool isHovered = (pUi && pUi->m_hoveredButton == hwnd);
 
-            int boxSize = 16;
-            int boxY = (rc.bottom - rc.top - boxSize) / 2;
-            RECT rBox = { 0, boxY, boxSize, boxY + boxSize };
+            int swW = pUi ? pUi->ScaleX(32) : 32;
+            int swH = pUi ? pUi->ScaleY(17) : 17;
+            int swY = (h - swH) / 2;
+            RECT rSwitch = { 0, swY, swW, swY + swH };
 
-            // Draw check box square with smooth corners
-            if (isChecked) {
-                ModernTheme::FillRoundedRect(memDC, rBox, 3, tokens.accentPrimary, tokens.accentPrimary, 1);
-                // Center accent indicator tick
-                RECT rTick = { rBox.left + 4, rBox.top + 4, rBox.right - 4, rBox.bottom - 4 };
-                ModernTheme::FillRoundedRect(memDC, rTick, 1, tokens.textOnAccent, tokens.textOnAccent, 0);
-            } else {
-                COLORREF border = isHovered ? tokens.borderCardHover : tokens.borderCard;
-                ModernTheme::FillRoundedRect(memDC, rBox, 3, tokens.bgControl, border, 1);
-            }
+            ModernTheme::DrawToggleSwitch(memDC, rSwitch, isChecked, isHovered, tokens.accentPrimary);
 
-            // Draw checkbox label text in bright readable primary color
             wchar_t text[128] = { 0 };
             GetWindowTextW(hwnd, text, 128);
             if (text[0]) {
                 SetBkMode(memDC, TRANSPARENT);
-                SetTextColor(memDC, isHovered ? tokens.textPrimary : tokens.textSecondary);
+                SetTextColor(memDC, (isHovered || isChecked) ? tokens.textPrimary : tokens.textSecondary);
                 HGDIOBJ oldFont = SelectObject(memDC, Theme::Font(Theme::FontSizeRole::Body));
-                RECT rText = { boxSize + 8, 0, rc.right, rc.bottom };
-                DrawTextW(memDC, text, -1, &rText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                int textLeft = swW + (pUi ? pUi->ScaleX(8) : 8);
+                RECT rText = { textLeft, 0, rc.right, rc.bottom };
+                DrawTextW(memDC, text, -1, &rText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
                 SelectObject(memDC, oldFont);
             }
 
-            BitBlt(hdc, 0, 0, rc.right - rc.left, rc.bottom - rc.top, memDC, 0, 0, SRCCOPY);
+            BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
             SelectObject(memDC, oldBmp);
             DeleteObject(memBmp);
             DeleteDC(memDC);
@@ -298,6 +429,152 @@ LRESULT CALLBACK UI::CheckboxSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
     return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
 
+LRESULT CALLBACK UI::ComboSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR /*uIdSubclass*/, DWORD_PTR dwRefData) {
+    UI* pUi = reinterpret_cast<UI*>(dwRefData);
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_MOUSEMOVE: {
+            if (pUi && pUi->m_hoveredCombo != hwnd) {
+                HWND old = pUi->m_hoveredCombo;
+                pUi->m_hoveredCombo = hwnd;
+                if (old && IsWindow(old)) InvalidateRect(old, nullptr, FALSE);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&tme);
+            }
+            break;
+        }
+
+        case WM_MOUSELEAVE: {
+            if (pUi && pUi->m_hoveredCombo == hwnd) {
+                pUi->m_hoveredCombo = nullptr;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            break;
+        }
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            int w = rc.right - rc.left;
+            int h = rc.bottom - rc.top;
+
+            HDC memDC = CreateCompatibleDC(hdc);
+            HBITMAP memBmp = CreateCompatibleBitmap(hdc, (std::max)(1, w), (std::max)(1, h));
+            HGDIOBJ oldBmp = SelectObject(memDC, memBmp);
+
+            const auto& tokens = Theme::Tokens();
+            FillRect(memDC, &rc, Theme::Brush(tokens.bgCard));
+
+            bool isEnabled = IsWindowEnabled(hwnd) != FALSE;
+            bool isDropped = (SendMessageW(hwnd, CB_GETDROPPEDSTATE, 0, 0) != FALSE);
+            bool isHovered = isEnabled && (pUi && pUi->m_hoveredCombo == hwnd);
+
+            COLORREF fillCol = !isEnabled ? tokens.bgCard : (isHovered || isDropped ? tokens.bgCardHover : tokens.bgControl);
+            COLORREF borderCol = isDropped ? tokens.accentPrimary : (isHovered ? tokens.borderCardHover : tokens.borderCard);
+            int rad = pUi ? pUi->ScaleX(tokens.cornerRadiusButton > 0 ? tokens.cornerRadiusButton : 5) : 6;
+
+            ModernTheme::FillRoundedRectAlpha(memDC, rc, rad, fillCol, isEnabled ? 255 : 140,
+                                              borderCol, isEnabled ? 255 : 120, isDropped ? 1.5f : 1.0f);
+
+            int padX = pUi ? pUi->ScaleX(10) : 10;
+            int chevronSpace = pUi ? pUi->ScaleX(24) : 24;
+            int textLeft = padX;
+
+            int sel = static_cast<int>(SendMessageW(hwnd, CB_GETCURSEL, 0, 0));
+            if (pUi && hwnd == pUi->m_comboLedColor && sel >= 0) {
+                int dotSz = pUi->ScaleX(10);
+                int dotY = (h - dotSz) / 2;
+                COLORREF swatchCol = pUi->GetLedPresetColor(sel);
+                Gdiplus::Graphics g(memDC);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                Gdiplus::SolidBrush sb(Gdiplus::Color(255, GetRValue(swatchCol), GetGValue(swatchCol), GetBValue(swatchCol)));
+                Gdiplus::Pen sp(Gdiplus::Color(160, 255, 255, 255), 1.0f);
+                g.FillEllipse(&sb, static_cast<float>(padX), static_cast<float>(dotY), static_cast<float>(dotSz), static_cast<float>(dotSz));
+                g.DrawEllipse(&sp, static_cast<float>(padX), static_cast<float>(dotY), static_cast<float>(dotSz), static_cast<float>(dotSz));
+                textLeft += dotSz + pUi->ScaleX(8);
+            }
+
+            if (sel >= 0) {
+                wchar_t itemText[128] = { 0 };
+                if (SendMessageW(hwnd, CB_GETLBTEXT, sel, reinterpret_cast<LPARAM>(itemText)) != CB_ERR) {
+                    SetBkMode(memDC, TRANSPARENT);
+                    SetTextColor(memDC, isEnabled ? tokens.textPrimary : tokens.textMuted);
+                    HGDIOBJ oldFont = SelectObject(memDC, Theme::Font(Theme::FontSizeRole::Body));
+                    RECT rText = { textLeft, 0, w - chevronSpace, h };
+                    DrawTextW(memDC, itemText, -1, &rText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                    SelectObject(memDC, oldFont);
+                }
+            }
+
+            // Crisp antialiased dropdown chevron
+            {
+                Gdiplus::Graphics g(memDC);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                COLORREF chevCol = !isEnabled ? tokens.textMuted : (isDropped || isHovered ? tokens.accentPrimary : tokens.textSecondary);
+                Gdiplus::Pen chevPen(Gdiplus::Color(255, GetRValue(chevCol), GetGValue(chevCol), GetBValue(chevCol)), 1.6f);
+                chevPen.SetStartCap(Gdiplus::LineCapRound);
+                chevPen.SetEndCap(Gdiplus::LineCapRound);
+                float cx = static_cast<float>(w - (pUi ? pUi->ScaleX(13) : 13));
+                float cy = static_cast<float>(h) * 0.5f;
+                float arm = static_cast<float>(pUi ? pUi->ScaleX(4) : 4);
+                if (isDropped) {
+                    g.DrawLine(&chevPen, cx - arm, cy + arm * 0.5f, cx, cy - arm * 0.5f);
+                    g.DrawLine(&chevPen, cx, cy - arm * 0.5f, cx + arm, cy + arm * 0.5f);
+                } else {
+                    g.DrawLine(&chevPen, cx - arm, cy - arm * 0.4f, cx, cy + arm * 0.6f);
+                    g.DrawLine(&chevPen, cx, cy + arm * 0.6f, cx + arm, cy - arm * 0.4f);
+                }
+            }
+
+            BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
+            SelectObject(memDC, oldBmp);
+            DeleteObject(memBmp);
+            DeleteDC(memDC);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+LRESULT CALLBACK UI::SliderSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR /*uIdSubclass*/, DWORD_PTR dwRefData) {
+    UI* pUi = reinterpret_cast<UI*>(dwRefData);
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_MOUSEMOVE: {
+            if (pUi) {
+                if (auto* s = pUi->GetSliderAnimState(hwnd)) {
+                    if (!s->isHovered) {
+                        s->isHovered = true;
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
+                        TrackMouseEvent(&tme);
+                    }
+                }
+            }
+            break;
+        }
+        case WM_MOUSELEAVE: {
+            if (pUi) {
+                if (auto* s = pUi->GetSliderAnimState(hwnd)) {
+                    if (s->isHovered) {
+                        s->isHovered = false;
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                }
+            }
+            break;
+        }
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
 LRESULT UI::StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_NCCREATE) {
         CREATESTRUCT* pcs = reinterpret_cast<CREATESTRUCT*>(lParam);
@@ -311,7 +588,6 @@ LRESULT UI::StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 }
 
 LRESULT UI::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    // B-05: TaskbarCreated - re-register tray icon after Explorer restart
     if (msg == s_msgTaskbarCreated || (s_msgTaskbarCreated == 0 && msg == RegisterWindowMessageW(L"TaskbarCreated"))) {
         if (s_msgTaskbarCreated == 0) s_msgTaskbarCreated = msg;
         CreateTrayIcon();
@@ -319,12 +595,30 @@ LRESULT UI::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     switch (msg) {
+        case WM_APP_SHOW_EXISTING:
+            ShowWindow(m_hwnd, SW_RESTORE);
+            SetForegroundWindow(m_hwnd);
+            if (m_monitor) m_monitor->SetUiVisible(true);
+            return 0;
+
+        case WM_SHOWWINDOW:
+            if (m_monitor) {
+                m_monitor->SetUiVisible(wParam != FALSE);
+            }
+            break;
+
+        case WM_DISPLAYCHANGE:
+            if (m_monitor) {
+                m_monitor->NotifyDisplayOrPowerChanged();
+            }
+            break;
+
         case WM_POWERBROADCAST:
             if (m_powerMgr) {
                 m_powerMgr->OnPowerBroadcast(wParam, lParam);
             }
             if (m_monitor) {
-                m_monitor->UpdateOnce();
+                m_monitor->NotifyDisplayOrPowerChanged();
             }
             if (m_autoLedEnabled && m_ledMgr && m_powerMgr) {
                 if (m_powerMgr->IsOnAcPower()) {
@@ -342,7 +636,6 @@ LRESULT UI::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_ERASEBKGND:
-            // Double-buffered rendering in WM_PAINT covers full client area
             return 1;
 
         case WM_PAINT: {
@@ -354,22 +647,26 @@ LRESULT UI::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_DPICHANGED: {
-            // B-03: Handle per-monitor DPI change
             const RECT* suggestedRect = reinterpret_cast<const RECT*>(lParam);
+            m_dpiX = LOWORD(wParam);
+            m_dpiY = HIWORD(wParam);
+            Theme::SetDpi(m_dpiY);
+            Theme::RebuildGdiCache();
+            RefreshFonts();
+            ReleaseBackbuffer();
+
             SetWindowPos(hwnd, nullptr, suggestedRect->left, suggestedRect->top,
                          suggestedRect->right - suggestedRect->left,
                          suggestedRect->bottom - suggestedRect->top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
-            m_dpiX = LOWORD(wParam);
-            m_dpiY = HIWORD(wParam);
-            Theme::RebuildGdiCache();
-            // Recompute layout and reposition controls at new DPI
+
             RECT clientRect;
             GetClientRect(hwnd, &clientRect);
             const auto& metrics = Theme::ScaledMetrics(m_dpiX);
             m_layout = Layout::Compute(clientRect.right - clientRect.left, clientRect.bottom - clientRect.top, metrics, m_compactMode, m_dpiX);
+            m_contentHeight = m_layout.totalContentHeight;
             LayoutControls();
-            InvalidateRect(hwnd, nullptr, TRUE);
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
             return 0;
         }
 
@@ -405,362 +702,246 @@ LRESULT UI::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             OnMouseWheel(GET_WHEEL_DELTA_WPARAM(wParam));
             return 0;
 
+        case WM_MEASUREITEM: {
+            LPMEASUREITEMSTRUCT lpmis = reinterpret_cast<LPMEASUREITEMSTRUCT>(lParam);
+            if (lpmis && lpmis->CtlType == ODT_COMBOBOX) {
+                lpmis->itemHeight = static_cast<UINT>(ScaleY(24));
+                return TRUE;
+            }
+            break;
+        }
+
         case WM_CTLCOLORDLG:
             return reinterpret_cast<INT_PTR>(Theme::Brush(Theme::Tokens().bgWindow));
 
         case WM_CTLCOLORSTATIC: {
             HDC hdcStatic = reinterpret_cast<HDC>(wParam);
             HWND hCtl = reinterpret_cast<HWND>(lParam);
-            RECT rc;
-            GetWindowRect(hCtl, &rc);
-            POINT pt = { rc.left, rc.top };
-            ScreenToClient(hwnd, &pt);
-
             const auto& tokens = Theme::Tokens();
-            SetTextColor(hdcStatic, tokens.textPrimary);
-            // B-04: Replace y<92 heuristic with a single geometry source (header band height)
-            int headerHeight = ScaleY(Theme::Metrics().headerHeight);
-            if (pt.y < headerHeight) {
-                SetBkColor(hdcStatic, tokens.bgWindow);
-                return reinterpret_cast<INT_PTR>(Theme::Brush(tokens.bgWindow));
-            } else {
-                SetBkColor(hdcStatic, tokens.bgCard);
-                return reinterpret_cast<INT_PTR>(Theme::Brush(tokens.bgCard));
-            }
+
+            bool isMutedDesc = (hCtl == m_lblGpuModeDesc || hCtl == m_lblFanStatus || hCtl == m_lblRefreshStatus);
+            bool isValueHighlight = (hCtl == m_lblCpuWatts || hCtl == m_lblGpuWatts || hCtl == m_lblCpuMinVal || hCtl == m_lblCpuMaxVal);
+            SetTextColor(hdcStatic, isMutedDesc ? tokens.textSecondary : (isValueHighlight ? tokens.textPrimary : tokens.textSecondary));
+
+            bool onHeader = (hCtl == m_chkAutoPower || hCtl == m_chkStartup);
+            COLORREF bg = onHeader ? tokens.bgWindow : tokens.bgCard;
+            SetBkColor(hdcStatic, bg);
+            return reinterpret_cast<INT_PTR>(Theme::Brush(bg));
         }
 
         case WM_CTLCOLORBTN: {
             HDC hdcBtn = reinterpret_cast<HDC>(wParam);
             HWND hCtl = reinterpret_cast<HWND>(lParam);
-            RECT rc;
-            GetWindowRect(hCtl, &rc);
-            POINT pt = { rc.left, rc.top };
-            ScreenToClient(hwnd, &pt);
-
             const auto& tokens = Theme::Tokens();
             SetTextColor(hdcBtn, tokens.textPrimary);
-            int headerHeight = ScaleY(Theme::Metrics().headerHeight);
-            if (pt.y < headerHeight) {
-                SetBkColor(hdcBtn, tokens.bgWindow);
-                return reinterpret_cast<INT_PTR>(Theme::Brush(tokens.bgWindow));
-            } else {
-                SetBkColor(hdcBtn, tokens.bgCard);
-                return reinterpret_cast<INT_PTR>(Theme::Brush(tokens.bgCard));
-            }
+            bool onHeader = (hCtl == m_chkAutoPower || hCtl == m_chkStartup ||
+                             hCtl == m_btnProfileToggle || hCtl == m_btnCompact || hCtl == m_btnTheme);
+            COLORREF bg = onHeader ? tokens.bgWindow : tokens.bgCard;
+            SetBkColor(hdcBtn, bg);
+            return reinterpret_cast<INT_PTR>(Theme::Brush(bg));
         }
 
         case WM_CTLCOLORLISTBOX: {
             HDC hdcList = reinterpret_cast<HDC>(wParam);
+            HWND hList = reinterpret_cast<HWND>(lParam);
+            if (hList) {
+                SetWindowTheme(hList, (Theme::Current() == Theme::ThemeId::Solarized) ? L"Explorer" : L"DarkMode_Explorer", nullptr);
+            }
             const auto& tokens = Theme::Tokens();
             SetTextColor(hdcList, tokens.textPrimary);
-            SetBkColor(hdcList, tokens.bgCard);
-            return reinterpret_cast<INT_PTR>(Theme::Brush(tokens.bgCard));
+            SetBkColor(hdcList, tokens.bgOverlay);
+            return reinterpret_cast<INT_PTR>(Theme::Brush(tokens.bgOverlay));
         }
 
         case WM_CTLCOLOREDIT: {
             HDC hdcEdit = reinterpret_cast<HDC>(wParam);
             const auto& tokens = Theme::Tokens();
             SetTextColor(hdcEdit, tokens.textPrimary);
-            SetBkColor(hdcEdit, tokens.bgCard);
-            return reinterpret_cast<INT_PTR>(Theme::Brush(tokens.bgCard));
+            SetBkColor(hdcEdit, tokens.bgControl);
+            return reinterpret_cast<INT_PTR>(Theme::Brush(tokens.bgControl));
         }
 
         case WM_DRAWITEM: {
             LPDRAWITEMSTRUCT pDIS = reinterpret_cast<LPDRAWITEMSTRUCT>(lParam);
-            if (pDIS && pDIS->CtlType == ODT_BUTTON) {
+            if (!pDIS) return FALSE;
+            const auto& tokens = Theme::Tokens();
+
+            // Dark Owner-Drawn ComboBox popup rows
+            if (pDIS->CtlType == ODT_COMBOBOX) {
+                if (pDIS->itemID == static_cast<UINT>(-1)) return TRUE;
+
+                bool isSel = (pDIS->itemState & ODS_SELECTED) != 0;
+                COLORREF rowBg = isSel ? tokens.bgCardHover : tokens.bgOverlay;
+                FillRect(pDIS->hDC, &pDIS->rcItem, Theme::Brush(rowBg));
+
+                if (isSel) {
+                    RECT bar = { pDIS->rcItem.left + ScaleX(2), pDIS->rcItem.top + ScaleY(3),
+                                 pDIS->rcItem.left + ScaleX(5), pDIS->rcItem.bottom - ScaleY(3) };
+                    ModernTheme::FillRoundedRectAlpha(pDIS->hDC, bar, 2, tokens.accentPrimary, 255, tokens.accentPrimary, 0, 0.0f);
+                }
+
+                int textLeft = pDIS->rcItem.left + ScaleX(10);
+                if (pDIS->CtlID == IDC_COMBO_LED_COLOR) {
+                    int dotSz = ScaleX(10);
+                    int dotY = pDIS->rcItem.top + (pDIS->rcItem.bottom - pDIS->rcItem.top - dotSz) / 2;
+                    COLORREF sc = GetLedPresetColor(static_cast<int>(pDIS->itemID));
+                    Gdiplus::Graphics g(pDIS->hDC);
+                    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                    Gdiplus::SolidBrush sb(Gdiplus::Color(255, GetRValue(sc), GetGValue(sc), GetBValue(sc)));
+                    g.FillEllipse(&sb, static_cast<float>(textLeft), static_cast<float>(dotY),
+                                  static_cast<float>(dotSz), static_cast<float>(dotSz));
+                    textLeft += dotSz + ScaleX(8);
+                }
+
+                wchar_t buf[128] = { 0 };
+                if (SendMessageW(pDIS->hwndItem, CB_GETLBTEXT, pDIS->itemID, reinterpret_cast<LPARAM>(buf)) != CB_ERR) {
+                    SetBkMode(pDIS->hDC, TRANSPARENT);
+                    SetTextColor(pDIS->hDC, isSel ? tokens.textPrimary : tokens.textSecondary);
+                    HGDIOBJ oldFont = SelectObject(pDIS->hDC, Theme::Font(Theme::FontSizeRole::Body));
+                    RECT rText = { textLeft, pDIS->rcItem.top, pDIS->rcItem.right - ScaleX(8), pDIS->rcItem.bottom };
+                    DrawTextW(pDIS->hDC, buf, -1, &rText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                    SelectObject(pDIS->hDC, oldFont);
+                }
+                return TRUE;
+            }
+
+            // Unified Owner-Drawn Buttons (handles EVERY button cleanly including Sync FX & Pin!)
+            if (pDIS->CtlType == ODT_BUTTON) {
                 bool isPressed = (pDIS->itemState & ODS_SELECTED) != 0;
                 bool isHovered = (pDIS->hwndItem == m_hoveredButton);
-                // B-06: Focus ring support
                 bool isFocused = (pDIS->itemState & ODS_FOCUS) != 0;
 
-                const auto& tokens = Theme::Tokens();
-
                 if (pDIS->CtlID == IDC_PROFILE_TOGGLE) {
-                    COLORREF accentColor = m_isPerformanceMode ? tokens.accentCpu : tokens.accentWarning;
+                    COLORREF accentColor = m_isPerformanceMode ? tokens.accentPrimary : tokens.accentWarning;
                     ModernTheme::DrawModernPillToggle(pDIS->hDC, pDIS->rcItem,
-                        L"Battery Saver", L"Performance Mode",
+                        L"Eco Saver", L"Performance",
                         m_isPerformanceMode, accentColor);
-                    // B-06: Draw focus ring if focused
                     if (isFocused) {
                         RECT focusRect = pDIS->rcItem;
-                        InflateRect(&focusRect, -2, -2);
-                        HPEN focusPen = Theme::Pen(tokens.borderFocus, 2);
-                        HBRUSH oldBrush = reinterpret_cast<HBRUSH>(SelectObject(pDIS->hDC, GetStockObject(NULL_BRUSH)));
-                        HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(pDIS->hDC, focusPen));
-                        RoundRect(pDIS->hDC, focusRect.left, focusRect.top, focusRect.right, focusRect.bottom,
-                                  ScaleX(Theme::Metrics().cornerRadiusButton), ScaleY(Theme::Metrics().cornerRadiusButton));
-                        SelectObject(pDIS->hDC, oldPen);
-                        SelectObject(pDIS->hDC, oldBrush);
+                        InflateRect(&focusRect, -1, -1);
+                        ModernTheme::FillRoundedRectAlpha(pDIS->hDC, focusRect, ScaleX(8), CLR_INVALID, 0, tokens.borderFocus, 200, 1.5f);
                     }
                     return TRUE;
                 }
 
-                if (pDIS->CtlID == IDC_BTN_APPLY) {
-                    wchar_t text[64];
-                    GetWindowTextW(pDIS->hwndItem, text, 64);
-                    ModernTheme::DrawModernButton(pDIS->hDC, pDIS->rcItem, text, isHovered, isPressed, true, tokens.accentCpu);
-                    if (isFocused) {
-                        RECT focusRect = pDIS->rcItem;
-                        InflateRect(&focusRect, -2, -2);
-                        HPEN focusPen = Theme::Pen(tokens.borderFocus, 2);
-                        HBRUSH oldBrush = reinterpret_cast<HBRUSH>(SelectObject(pDIS->hDC, GetStockObject(NULL_BRUSH)));
-                        HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(pDIS->hDC, focusPen));
-                        RoundRect(pDIS->hDC, focusRect.left, focusRect.top, focusRect.right, focusRect.bottom,
-                                  ScaleX(Theme::Metrics().cornerRadiusButton), ScaleY(Theme::Metrics().cornerRadiusButton));
-                        SelectObject(pDIS->hDC, oldPen);
-                        SelectObject(pDIS->hDC, oldBrush);
+                wchar_t text[64] = { 0 };
+                GetWindowTextW(pDIS->hwndItem, text, 64);
+
+                bool isSelected = false;
+                bool isSolidCTA = false;
+                COLORREF accent = tokens.accentPrimary;
+
+                switch (pDIS->CtlID) {
+                    case IDC_BTN_APPLY: {
+                        bool isDirty = (m_currentCpuWatts != m_appliedCpuWatts || m_currentGpuWatts != m_appliedGpuWatts);
+                        isSelected = isDirty;
+                        isSolidCTA = isDirty;
+                        accent = isDirty ? tokens.accentPrimary : tokens.accentSuccess;
+                        break;
                     }
-                    return TRUE;
+                    case IDC_BTN_FAN_SILENT:
+                        isSelected = (m_activeFanPreset == FanPreset::Silent);
+                        accent = tokens.accentPrimary;
+                        break;
+                    case IDC_BTN_FAN_BALANCED:
+                        isSelected = (m_activeFanPreset == FanPreset::Balanced);
+                        accent = tokens.accentPrimary;
+                        break;
+                    case IDC_BTN_FAN_COOL:
+                        isSelected = (m_activeFanPreset == FanPreset::Cool);
+                        accent = tokens.accentPrimary;
+                        break;
+                    case IDC_BTN_FAN_MAX:
+                        isSelected = (m_activeFanPreset == FanPreset::Max);
+                        accent = tokens.accentWarning;
+                        break;
+                    case IDC_RDO_GPU_AUTO:
+                        isSelected = (m_activeGpuMode == GpuMode::Auto);
+                        accent = tokens.accentGpu;
+                        break;
+                    case IDC_RDO_GPU_INTEGRATED:
+                        isSelected = (m_activeGpuMode == GpuMode::IntegratedOnly);
+                        accent = tokens.accentSuccess;
+                        break;
+                    case IDC_RDO_GPU_HYBRID:
+                        isSelected = (m_activeGpuMode == GpuMode::Hybrid);
+                        accent = tokens.accentGpu;
+                        break;
+                    case IDC_RDO_GPU_DISCRETE:
+                        isSelected = (m_activeGpuMode == GpuMode::DiscreteOnly);
+                        accent = tokens.accentWarning;
+                        break;
+                    case IDC_BTN_LED_APPLY:
+                        isSelected = true;
+                        isSolidCTA = false;
+                        accent = tokens.accentLed;
+                        break;
+                    case IDC_BTN_LED_PICK_COLOR:
+                        accent = m_customLedColor;
+                        break;
+                    case IDC_BTN_LED_ON:
+                    case IDC_BTN_LED_RESTORE:
+                        accent = tokens.accentPrimary;
+                        break;
+                    case IDC_BTN_LED_OFF:
+                        accent = tokens.accentDanger;
+                        break;
+                    case IDC_BTN_LED_RAINBOW:
+                    case IDC_BTN_LED_FETCH:
+                        accent = tokens.accentLed;
+                        break;
+                    case IDC_BTN_CLOSE:
+                        wcscpy_s(text, L"\u2715");
+                        accent = tokens.accentDanger;
+                        break;
+                    case IDC_BTN_COMPACT:
+                        wcscpy_s(text, m_compactMode ? L"EXPAND" : L"MINI");
+                        accent = tokens.accentSecondary;
+                        break;
+                    case IDC_BTN_PIN:
+                        wcscpy_s(text, L"PIN");
+                        isSelected = m_alwaysOnTop;
+                        accent = tokens.accentPrimary;
+                        break;
+                    case IDC_BTN_THEME_CYCLE:
+                        wcscpy_s(text, L"THEME");
+                        accent = tokens.accentPrimary;
+                        break;
+                    default:
+                        if (pDIS->CtlID >= IDC_BTN_THEME_0 && pDIS->CtlID <= IDC_BTN_THEME_4) {
+                            int themeIdx = pDIS->CtlID - IDC_BTN_THEME_0;
+                            isSelected = (static_cast<int>(Theme::Current()) == themeIdx);
+                            if (themeIdx == 0) accent = RGB(255, 0, 168);
+                            else if (themeIdx == 1) accent = RGB(0, 210, 255);
+                            else if (themeIdx == 2) accent = RGB(124, 92, 255);
+                            else if (themeIdx == 3) accent = RGB(255, 176, 0);
+                            else if (themeIdx == 4) accent = RGB(38, 139, 210);
+                        }
+                        break;
                 }
 
-                if (pDIS->CtlID == IDC_BTN_FAN_SILENT || pDIS->CtlID == IDC_BTN_FAN_BALANCED ||
-                    pDIS->CtlID == IDC_BTN_FAN_COOL || pDIS->CtlID == IDC_BTN_FAN_MAX) {
-                    wchar_t text[32];
-                    GetWindowTextW(pDIS->hwndItem, text, 32);
-
-                    bool isSelected = false;
-                    bool isAuto = (m_chkAutoFan && SendMessage(m_chkAutoFan, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                    if (!isAuto) {
-                        if (pDIS->CtlID == IDC_BTN_FAN_SILENT && m_activeFanPreset == FanPreset::Silent) isSelected = true;
-                        else if (pDIS->CtlID == IDC_BTN_FAN_BALANCED && m_activeFanPreset == FanPreset::Balanced) isSelected = true;
-                        else if (pDIS->CtlID == IDC_BTN_FAN_COOL && m_activeFanPreset == FanPreset::Cool) isSelected = true;
-                        else if (pDIS->CtlID == IDC_BTN_FAN_MAX && m_activeFanPreset == FanPreset::Max) isSelected = true;
-                    }
-
-                    COLORREF fanAccent = (pDIS->CtlID == IDC_BTN_FAN_MAX) ? tokens.accentWarning : tokens.accentCpu;
-                    ModernTheme::DrawModernButton(pDIS->hDC, pDIS->rcItem, text, isHovered, isPressed, isSelected, fanAccent);
-                    if (isFocused) {
-                        RECT focusRect = pDIS->rcItem;
-                        InflateRect(&focusRect, -2, -2);
-                        HPEN focusPen = Theme::Pen(tokens.borderFocus, 2);
-                        HBRUSH oldBrush = reinterpret_cast<HBRUSH>(SelectObject(pDIS->hDC, GetStockObject(NULL_BRUSH)));
-                        HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(pDIS->hDC, focusPen));
-                        RoundRect(pDIS->hDC, focusRect.left, focusRect.top, focusRect.right, focusRect.bottom,
-                                  ScaleX(Theme::Metrics().cornerRadiusButton), ScaleY(Theme::Metrics().cornerRadiusButton));
-                        SelectObject(pDIS->hDC, oldPen);
-                        SelectObject(pDIS->hDC, oldBrush);
-                    }
-                    return TRUE;
+                // Clear header button corners with bgWindow when positioned in top command bar
+                if (pDIS->CtlID == IDC_BTN_COMPACT || pDIS->CtlID == IDC_BTN_THEME_CYCLE ||
+                    pDIS->CtlID == IDC_BTN_CLOSE || pDIS->CtlID == IDC_BTN_PIN) {
+                    FillRect(pDIS->hDC, &pDIS->rcItem, Theme::Brush(m_compactMode ? tokens.bgControl : tokens.bgWindow));
                 }
 
-                if (pDIS->CtlID == IDC_BTN_LED_APPLY) {
-                    wchar_t text[64];
-                    GetWindowTextW(pDIS->hwndItem, text, 64);
-                    ModernTheme::DrawModernButton(pDIS->hDC, pDIS->rcItem, text, isHovered, isPressed, true, tokens.accentLed);
-                    if (isFocused) {
-                        RECT focusRect = pDIS->rcItem;
-                        InflateRect(&focusRect, -2, -2);
-                        HPEN focusPen = Theme::Pen(tokens.borderFocus, 2);
-                        HBRUSH oldBrush = reinterpret_cast<HBRUSH>(SelectObject(pDIS->hDC, GetStockObject(NULL_BRUSH)));
-                        HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(pDIS->hDC, focusPen));
-                        RoundRect(pDIS->hDC, focusRect.left, focusRect.top, focusRect.right, focusRect.bottom,
-                                  ScaleX(Theme::Metrics().cornerRadiusButton), ScaleY(Theme::Metrics().cornerRadiusButton));
-                        SelectObject(pDIS->hDC, oldPen);
-                        SelectObject(pDIS->hDC, oldBrush);
-                    }
-                    return TRUE;
+                ModernTheme::DrawModernButton(pDIS->hDC, pDIS->rcItem, text, isHovered, isPressed, isSelected, accent, isSolidCTA);
+
+                if (isFocused) {
+                    RECT focusRect = pDIS->rcItem;
+                    InflateRect(&focusRect, -1, -1);
+                    ModernTheme::FillRoundedRectAlpha(pDIS->hDC, focusRect, ScaleX(tokens.cornerRadiusButton), CLR_INVALID, 0, tokens.borderFocus, 200, 1.5f);
                 }
-
-                if (pDIS->CtlID == IDC_BTN_LED_PICK_COLOR) {
-                    wchar_t text[64];
-                    GetWindowTextW(pDIS->hwndItem, text, 64);
-                    ModernTheme::DrawModernButton(pDIS->hDC, pDIS->rcItem, text, isHovered, isPressed, false, m_customLedColor);
-                    if (isFocused) {
-                        RECT focusRect = pDIS->rcItem;
-                        InflateRect(&focusRect, -2, -2);
-                        HPEN focusPen = Theme::Pen(tokens.borderFocus, 2);
-                        HBRUSH oldBrush = reinterpret_cast<HBRUSH>(SelectObject(pDIS->hDC, GetStockObject(NULL_BRUSH)));
-                        HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(pDIS->hDC, focusPen));
-                        RoundRect(pDIS->hDC, focusRect.left, focusRect.top, focusRect.right, focusRect.bottom,
-                                  ScaleX(Theme::Metrics().cornerRadiusButton), ScaleY(Theme::Metrics().cornerRadiusButton));
-                        SelectObject(pDIS->hDC, oldPen);
-                        SelectObject(pDIS->hDC, oldBrush);
-                    }
-                    return TRUE;
-                }
-
-                if (pDIS->CtlID == IDC_BTN_LED_ON) {
-                    wchar_t text[64];
-                    GetWindowTextW(pDIS->hwndItem, text, 64);
-                    ModernTheme::DrawModernButton(pDIS->hDC, pDIS->rcItem, text, isHovered, isPressed, false, tokens.accentCpu);
-                    if (isFocused) {
-                        RECT focusRect = pDIS->rcItem;
-                        InflateRect(&focusRect, -2, -2);
-                        HPEN focusPen = Theme::Pen(tokens.borderFocus, 2);
-                        HBRUSH oldBrush = reinterpret_cast<HBRUSH>(SelectObject(pDIS->hDC, GetStockObject(NULL_BRUSH)));
-                        HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(pDIS->hDC, focusPen));
-                        RoundRect(pDIS->hDC, focusRect.left, focusRect.top, focusRect.right, focusRect.bottom,
-                                  ScaleX(Theme::Metrics().cornerRadiusButton), ScaleY(Theme::Metrics().cornerRadiusButton));
-                        SelectObject(pDIS->hDC, oldPen);
-                        SelectObject(pDIS->hDC, oldBrush);
-                    }
-                    return TRUE;
-                }
-
-                if (pDIS->CtlID == IDC_BTN_LED_OFF) {
-                    wchar_t text[64];
-                    GetWindowTextW(pDIS->hwndItem, text, 64);
-                    ModernTheme::DrawModernButton(pDIS->hDC, pDIS->rcItem, text, isHovered, isPressed, false, tokens.accentWarning);
-                    if (isFocused) {
-                        RECT focusRect = pDIS->rcItem;
-                        InflateRect(&focusRect, -2, -2);
-                        HPEN focusPen = Theme::Pen(tokens.borderFocus, 2);
-                        HBRUSH oldBrush = reinterpret_cast<HBRUSH>(SelectObject(pDIS->hDC, GetStockObject(NULL_BRUSH)));
-                        HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(pDIS->hDC, focusPen));
-                        RoundRect(pDIS->hDC, focusRect.left, focusRect.top, focusRect.right, focusRect.bottom,
-                                  ScaleX(Theme::Metrics().cornerRadiusButton), ScaleY(Theme::Metrics().cornerRadiusButton));
-                        SelectObject(pDIS->hDC, oldPen);
-                        SelectObject(pDIS->hDC, oldBrush);
-                    }
-                    return TRUE;
-                }
-
-                if (pDIS->CtlID == IDC_BTN_LED_RAINBOW) {
-                    wchar_t text[64];
-                    GetWindowTextW(pDIS->hwndItem, text, 64);
-                    ModernTheme::DrawModernButton(pDIS->hDC, pDIS->rcItem, text, isHovered, isPressed, false, tokens.accentInfo);
-                    if (isFocused) {
-                        RECT focusRect = pDIS->rcItem;
-                        InflateRect(&focusRect, -2, -2);
-                        HPEN focusPen = Theme::Pen(tokens.borderFocus, 2);
-                        HBRUSH oldBrush = reinterpret_cast<HBRUSH>(SelectObject(pDIS->hDC, GetStockObject(NULL_BRUSH)));
-                        HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(pDIS->hDC, focusPen));
-                        RoundRect(pDIS->hDC, focusRect.left, focusRect.top, focusRect.right, focusRect.bottom,
-                                  ScaleX(Theme::Metrics().cornerRadiusButton), ScaleY(Theme::Metrics().cornerRadiusButton));
-                        SelectObject(pDIS->hDC, oldPen);
-                        SelectObject(pDIS->hDC, oldBrush);
-                    }
-                    return TRUE;
-                }
-
-                if (pDIS->CtlID == IDC_BTN_LED_RESTORE) {
-                    wchar_t text[64];
-                    GetWindowTextW(pDIS->hwndItem, text, 64);
-                    ModernTheme::DrawModernButton(pDIS->hDC, pDIS->rcItem, text, isHovered, isPressed, false, tokens.accentCpu);
-                    if (isFocused) {
-                        RECT focusRect = pDIS->rcItem;
-                        InflateRect(&focusRect, -2, -2);
-                        HPEN focusPen = Theme::Pen(tokens.borderFocus, 2);
-                        HBRUSH oldBrush = reinterpret_cast<HBRUSH>(SelectObject(pDIS->hDC, GetStockObject(NULL_BRUSH)));
-                        HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(pDIS->hDC, focusPen));
-                        RoundRect(pDIS->hDC, focusRect.left, focusRect.top, focusRect.right, focusRect.bottom,
-                                  ScaleX(Theme::Metrics().cornerRadiusButton), ScaleY(Theme::Metrics().cornerRadiusButton));
-                        SelectObject(pDIS->hDC, oldPen);
-                        SelectObject(pDIS->hDC, oldBrush);
-                    }
-                    return TRUE;
-                }
-
-                if (pDIS->CtlID == IDC_BTN_CLOSE) {
-                    const wchar_t* text = L"\u2715";
-                    ModernTheme::DrawModernButton(pDIS->hDC, pDIS->rcItem, text, isHovered, isPressed, false, tokens.accentDanger);
-                    if (isFocused) {
-                        RECT focusRect = pDIS->rcItem;
-                        InflateRect(&focusRect, -2, -2);
-                        HPEN focusPen = Theme::Pen(tokens.borderFocus, 2);
-                        HBRUSH oldBrush = reinterpret_cast<HBRUSH>(SelectObject(pDIS->hDC, GetStockObject(NULL_BRUSH)));
-                        HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(pDIS->hDC, focusPen));
-                        RoundRect(pDIS->hDC, focusRect.left, focusRect.top, focusRect.right, focusRect.bottom,
-                                  ScaleX(Theme::Metrics().cornerRadiusButton), ScaleY(Theme::Metrics().cornerRadiusButton));
-                        SelectObject(pDIS->hDC, oldPen);
-                        SelectObject(pDIS->hDC, oldBrush);
-                    }
-                    return TRUE;
-                }
-
-                if (pDIS->CtlID == IDC_BTN_COMPACT) {
-                    const wchar_t* text = m_compactMode ? L"EXPAND" : L"MINI";
-                    ModernTheme::DrawModernButton(pDIS->hDC, pDIS->rcItem, text, isHovered, isPressed, false, tokens.accentSecondary);
-                    if (isFocused) {
-                        RECT focusRect = pDIS->rcItem;
-                        InflateRect(&focusRect, -2, -2);
-                        HPEN focusPen = Theme::Pen(tokens.borderFocus, 2);
-                        HBRUSH oldBrush = reinterpret_cast<HBRUSH>(SelectObject(pDIS->hDC, GetStockObject(NULL_BRUSH)));
-                        HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(pDIS->hDC, focusPen));
-                        RoundRect(pDIS->hDC, focusRect.left, focusRect.top, focusRect.right, focusRect.bottom,
-                                  ScaleX(Theme::Metrics().cornerRadiusButton), ScaleY(Theme::Metrics().cornerRadiusButton));
-                        SelectObject(pDIS->hDC, oldPen);
-                        SelectObject(pDIS->hDC, oldBrush);
-                    }
-                    return TRUE;
-                }
-
-                if (pDIS->CtlID == IDC_BTN_THEME_CYCLE) {
-                    ModernTheme::DrawModernButton(pDIS->hDC, pDIS->rcItem, L"THEME", isHovered, isPressed, false, tokens.accentPrimary);
-                    if (isFocused) {
-                        RECT focusRect = pDIS->rcItem;
-                        InflateRect(&focusRect, -2, -2);
-                        HPEN focusPen = Theme::Pen(tokens.borderFocus, 2);
-                        HBRUSH oldBrush = reinterpret_cast<HBRUSH>(SelectObject(pDIS->hDC, GetStockObject(NULL_BRUSH)));
-                        HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(pDIS->hDC, focusPen));
-                        RoundRect(pDIS->hDC, focusRect.left, focusRect.top, focusRect.right, focusRect.bottom,
-                                  ScaleX(Theme::Metrics().cornerRadiusButton), ScaleY(Theme::Metrics().cornerRadiusButton));
-                        SelectObject(pDIS->hDC, oldPen);
-                        SelectObject(pDIS->hDC, oldBrush);
-                    }
-                    return TRUE;
-                }
-
-                if (pDIS->CtlID >= IDC_RDO_GPU_AUTO && pDIS->CtlID <= IDC_RDO_GPU_DISCRETE) {
-                    wchar_t text[32];
-                    GetWindowTextW(pDIS->hwndItem, text, 32);
-                    bool isSelected = false;
-                    if (pDIS->CtlID == IDC_RDO_GPU_AUTO && m_activeGpuMode == GpuMode::Auto) isSelected = true;
-                    else if (pDIS->CtlID == IDC_RDO_GPU_INTEGRATED && m_activeGpuMode == GpuMode::IntegratedOnly) isSelected = true;
-                    else if (pDIS->CtlID == IDC_RDO_GPU_HYBRID && m_activeGpuMode == GpuMode::Hybrid) isSelected = true;
-                    else if (pDIS->CtlID == IDC_RDO_GPU_DISCRETE && m_activeGpuMode == GpuMode::DiscreteOnly) isSelected = true;
-
-                    ModernTheme::DrawModernButton(pDIS->hDC, pDIS->rcItem, text, isHovered, isPressed, isSelected, tokens.accentGpu);
-                    if (isFocused) {
-                        RECT focusRect = pDIS->rcItem;
-                        InflateRect(&focusRect, -2, -2);
-                        HPEN focusPen = Theme::Pen(tokens.borderFocus, 2);
-                        HBRUSH oldBrush = reinterpret_cast<HBRUSH>(SelectObject(pDIS->hDC, GetStockObject(NULL_BRUSH)));
-                        HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(pDIS->hDC, focusPen));
-                        RoundRect(pDIS->hDC, focusRect.left, focusRect.top, focusRect.right, focusRect.bottom,
-                                  ScaleX(Theme::Metrics().cornerRadiusButton), ScaleY(Theme::Metrics().cornerRadiusButton));
-                        SelectObject(pDIS->hDC, oldPen);
-                        SelectObject(pDIS->hDC, oldBrush);
-                    }
-                    return TRUE;
-                }
-
-                if (pDIS->CtlID >= IDC_BTN_THEME_0 && pDIS->CtlID <= IDC_BTN_THEME_4) {
-                    wchar_t text[32];
-                    GetWindowTextW(pDIS->hwndItem, text, 32);
-                    int themeIdx = pDIS->CtlID - IDC_BTN_THEME_0;
-                    bool isSelected = (static_cast<int>(Theme::Current()) == themeIdx);
-
-                    COLORREF themeColor = tokens.accentPrimary;
-                    if (themeIdx == 0) themeColor = RGB(255, 0, 168);       // Cyberpunk Magenta
-                    else if (themeIdx == 1) themeColor = RGB(76, 141, 255); // Stealth Blue
-                    else if (themeIdx == 2) themeColor = RGB(0, 240, 255);  // Spectrum Cyan
-                    else if (themeIdx == 3) themeColor = RGB(0, 255, 102);  // Phosphor Green
-                    else if (themeIdx == 4) themeColor = RGB(181, 137, 0);  // Solarized Gold
-
-                    ModernTheme::DrawModernButton(pDIS->hDC, pDIS->rcItem, text, isHovered, isPressed, isSelected, themeColor);
-                    if (isFocused) {
-                        RECT focusRect = pDIS->rcItem;
-                        InflateRect(&focusRect, -2, -2);
-                        HPEN focusPen = Theme::Pen(tokens.borderFocus, 2);
-                        HBRUSH oldBrush = reinterpret_cast<HBRUSH>(SelectObject(pDIS->hDC, GetStockObject(NULL_BRUSH)));
-                        HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(pDIS->hDC, focusPen));
-                        RoundRect(pDIS->hDC, focusRect.left, focusRect.top, focusRect.right, focusRect.bottom,
-                                  ScaleX(Theme::Metrics().cornerRadiusButton), ScaleY(Theme::Metrics().cornerRadiusButton));
-                        SelectObject(pDIS->hDC, oldPen);
-                        SelectObject(pDIS->hDC, oldBrush);
-                    }
-                    return TRUE;
-                }
+                return TRUE;
             }
             return DefWindowProc(hwnd, msg, wParam, lParam);
         }
 
         case WM_SYSCOMMAND:
             if ((wParam & 0xFFF0) == SC_MINIMIZE) {
-                // Minimize directly to hidden icons tray instead of taskbar
                 ShowWindow(m_hwnd, SW_HIDE);
-                SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+                if (m_monitor) m_monitor->SetUiVisible(false);
                 return 0;
             }
             return DefWindowProc(hwnd, msg, wParam, lParam);
@@ -780,9 +961,8 @@ LRESULT UI::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 GetCursorPos(&pt);
                 ScreenToClient(hwnd, &pt);
                 POINT ptLayout = { pt.x, pt.y + (m_compactMode ? 0 : m_scrollY) };
-                // Use layout engine rects for telemetry card hover detection
                 const auto& L = m_layout;
-                if (L.clientWidth > 0) {
+                if (L.clientWidth > 0 && (m_compactMode || pt.y >= L.rHeaderBar.bottom)) {
                     bool overCard = PtInRect(&L.rCardCpu, ptLayout) || PtInRect(&L.rCardGpu, ptLayout) ||
                                     PtInRect(&L.rCardPower, ptLayout) || PtInRect(&L.rCardFan, ptLayout);
                     if (overCard) {
@@ -795,26 +975,21 @@ LRESULT UI::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_NCHITTEST: {
-            // §15: Borderless drag — return HTCAPTION over grab bar so Windows moves the window,
-            // but only if not over a child control (buttons/sliders/combos stay clickable).
             if (m_borderless) {
                 POINT pt;
                 GetCursorPos(&pt);
                 ScreenToClient(hwnd, &pt);
 
-                // Determine grab bar rect
                 RECT grabRect = { 0, 0, 0, 0 };
                 if (m_compactMode && m_layout.clientWidth > 0) {
                     grabRect = m_layout.rCompactGrab;
-                } else if (!m_compactMode) {
-                    // Normal borderless: top 32px is the grab bar
+                } else {
                     RECT client;
                     GetClientRect(hwnd, &client);
-                    grabRect = { 0, 0, client.right, 32 };
+                    grabRect = { 0, 0, client.right, ScaleY(34) };
                 }
 
                 if (PtInRect(&grabRect, pt)) {
-                    // Check if cursor is over a child control within the grab bar
                     HWND hChild = ChildWindowFromPoint(hwnd, pt);
                     if (hChild == nullptr || hChild == hwnd) {
                         return HTCAPTION;
@@ -831,24 +1006,23 @@ LRESULT UI::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             tme.hwndTrack = hwnd;
             TrackMouseEvent(&tme);
 
-            int x = LOWORD(lParam);
-            int y = HIWORD(lParam);
+            int x = GET_X_LPARAM(lParam);
+            int y = GET_Y_LPARAM(lParam);
             POINT pt = { x, y + (m_compactMode ? 0 : m_scrollY) };
 
             int newHovered = -1;
             const auto& L = m_layout;
-            if (L.clientWidth > 0) {
-                if (PtInRect(&L.rCardCpu, pt)) newHovered = 0;      // CPU
-                else if (PtInRect(&L.rCardGpu, pt)) newHovered = 1; // GPU
-                else if (PtInRect(&L.rCardPower, pt)) newHovered = 2; // Power
-                else if (PtInRect(&L.rCardFan, pt)) newHovered = 3;  // Cooling
+            if (L.clientWidth > 0 && (m_compactMode || y >= L.rHeaderBar.bottom)) {
+                if (PtInRect(&L.rCardCpu, pt)) newHovered = 0;
+                else if (PtInRect(&L.rCardGpu, pt)) newHovered = 1;
+                else if (PtInRect(&L.rCardPower, pt)) newHovered = 2;
+                else if (PtInRect(&L.rCardFan, pt)) newHovered = 3;
             }
 
             if (newHovered != m_hoveredCard) {
                 m_hoveredCard = newHovered;
-                // Invalidate only telemetry section using layout rect
                 if (L.clientWidth > 0) {
-                    RECT telemetryRect = L.rTelemetry;
+                    RECT telemetryRect = LayoutToClient(L.rTelemetry);
                     InvalidateRect(m_hwnd, &telemetryRect, FALSE);
                 }
             }
@@ -860,7 +1034,7 @@ LRESULT UI::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 m_hoveredCard = -1;
                 const auto& L = m_layout;
                 if (L.clientWidth > 0) {
-                    RECT telemetryRect = L.rTelemetry;
+                    RECT telemetryRect = LayoutToClient(L.rTelemetry);
                     InvalidateRect(m_hwnd, &telemetryRect, FALSE);
                 }
             }
@@ -869,28 +1043,26 @@ LRESULT UI::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_CLOSE:
             ShowWindow(m_hwnd, SW_HIDE);
-            SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+            if (m_monitor) m_monitor->SetUiVisible(false);
             return 0;
 
         case WM_DESTROY:
-            // B-15: Clear the global instance pointer to prevent dangling pointer
             g_uiInstance = nullptr;
             PostQuitMessage(0);
             return 0;
 
         case WM_NCDESTROY:
-            // B-15: Ensure global instance pointer is cleared even if WM_DESTROY was bypassed
             g_uiInstance = nullptr;
             return 0;
 
         case WM_GETMINMAXINFO: {
             MINMAXINFO* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
             if (m_compactMode) {
-                mmi->ptMinTrackSize.x = ScaleX(200);
-                mmi->ptMinTrackSize.y = ScaleY(80);
+                mmi->ptMinTrackSize.x = ScaleX(kCompactLogicalW);
+                mmi->ptMinTrackSize.y = ScaleY(kCompactLogicalH);
             } else {
-                mmi->ptMinTrackSize.x = ScaleX(460);
-                mmi->ptMinTrackSize.y = ScaleY(380);
+                mmi->ptMinTrackSize.x = ScaleX(520);
+                mmi->ptMinTrackSize.y = ScaleY(460);
             }
             return 0;
         }
@@ -908,27 +1080,29 @@ LRESULT UI::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         default:
             return DefWindowProc(hwnd, msg, wParam, lParam);
     }
+    return DefWindowProc(hwnd, msg, wParam, lParam);
 }
 
 bool UI::CreateMainWindow(HINSTANCE hInstance, int nCmdShow) {
-    m_borderless = false;
+    m_borderless = m_compactMode;
 
-    // Get monitor work area so window fits comfortably without overflowing the taskbar
     RECT workArea{};
     SystemParametersInfo(SPI_GETWORKAREA, 0, &workArea, 0);
     int screenW = workArea.right - workArea.left;
     int screenH = workArea.bottom - workArea.top;
 
-    const int clientWidth = m_compactMode ? ScaleX(280) : ((screenW >= 1200) ? (std::min)(ScaleX(1020), screenW - 40) : (std::min)(ScaleX(560), screenW - 40));
-    const int clientHeight = m_compactMode ? ScaleY(120) : (std::min)(ScaleY(780), screenH - 80);
+    const int clientWidth = m_compactMode ? ScaleX(kCompactLogicalW) :
+        ((screenW >= 1200) ? (std::min)(ScaleX(kWindowLogicalW), screenW - 36) : (std::min)(ScaleX(580), screenW - 36));
+    const int clientHeight = m_compactMode ? ScaleY(kCompactLogicalH) :
+        (std::min)(ScaleY(kWindowLogicalH), screenH - 56);
 
     DWORD style = m_compactMode ?
-        (WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN) :
-        (WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_VSCROLL);
+        (WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN) :
+        (WS_OVERLAPPEDWINDOW | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_VSCROLL);
 
     DWORD exStyle = m_compactMode ?
         (WS_EX_TOOLWINDOW | (m_alwaysOnTop ? WS_EX_TOPMOST : 0)) :
-        (WS_EX_APPWINDOW);
+        (WS_EX_APPWINDOW | (m_alwaysOnTop ? WS_EX_TOPMOST : 0));
 
     RECT rect = { 0, 0, clientWidth, clientHeight };
     AdjustWindowRectEx(&rect, style, FALSE, exStyle);
@@ -941,7 +1115,7 @@ bool UI::CreateMainWindow(HINSTANCE hInstance, int nCmdShow) {
     m_hwnd = CreateWindowExW(
         exStyle,
         L"PowerConfiguratorWindow",
-        L"Power Configurator - Alienware m16 R2",
+        L"Power Configurator \u2014 Alienware m16 R2",
         style,
         posX, posY,
         winW, winH,
@@ -949,36 +1123,81 @@ bool UI::CreateMainWindow(HINSTANCE hInstance, int nCmdShow) {
 
     if (!m_hwnd) return false;
 
-    // Apply Windows 11 DWM immersive dark mode and corner preference via Theme engine
-    BOOL dark = TRUE;
-    DwmSetWindowAttribute(m_hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
-    DwmSetWindowAttribute(m_hwnd, 19, &dark, sizeof(dark));
+    if (m_appIconBig)   SendMessageW(m_hwnd, WM_SETICON, ICON_BIG,   reinterpret_cast<LPARAM>(m_appIconBig));
+    if (m_appIconSmall) SendMessageW(m_hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(m_appIconSmall));
 
-    const auto& tokens = Theme::Tokens();
-    DWORD corner = tokens.sharpWindowCorners ? DWMWCP_DONOTROUND : DWMWCP_ROUND;
-    DwmSetWindowAttribute(m_hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &corner, sizeof(corner));
+    // Apply dark Windows 11 scrollbar & DWM fused caption chrome
+    SetWindowTheme(m_hwnd, (Theme::Current() == Theme::ThemeId::Solarized) ? L"Explorer" : L"DarkMode_Explorer", nullptr);
+    Theme::SetTheme(m_hwnd, Theme::Current());
 
-    // Compute initial layout with scaled metrics
+    UINT winDpi = GetDpiForWindow(m_hwnd);
+    if (winDpi > 0) {
+        m_dpiX = m_dpiY = winDpi;
+        Theme::SetDpi(m_dpiY);
+    }
+
     RECT clientRect;
     GetClientRect(m_hwnd, &clientRect);
     const auto& metrics = Theme::ScaledMetrics(m_dpiX);
     m_layout = Layout::Compute(clientRect.right - clientRect.left, clientRect.bottom - clientRect.top, metrics, m_compactMode, m_dpiX);
     m_contentHeight = m_layout.totalContentHeight;
 
-    ShowWindow(m_hwnd, nCmdShow);
-    UpdateWindow(m_hwnd);
+    if (nCmdShow != SW_HIDE) {
+        ShowWindow(m_hwnd, nCmdShow);
+        UpdateWindow(m_hwnd);
+    }
     return true;
 }
 
-void UI::CreateControls() {
-    m_fontTitle = Theme::Font(Theme::FontSizeRole::Title);
-    m_fontSemi = Theme::Font(Theme::FontSizeRole::Subheader);
-    m_fontNormal = Theme::Font(Theme::FontSizeRole::Body);
-    m_fontSmall = Theme::Font(Theme::FontSizeRole::Small);
+void UI::RefreshFonts() {
+    m_fontTitle     = Theme::Font(Theme::FontSizeRole::Title);
+    m_fontSemi      = Theme::Font(Theme::FontSizeRole::Subheader);
+    m_fontNormal    = Theme::Font(Theme::FontSizeRole::Body);
+    m_fontSmall     = Theme::Font(Theme::FontSizeRole::Small);
     m_fontMonospace = Theme::Font(Theme::FontSizeRole::Mono);
-    m_fontLarge = Theme::Font(Theme::FontSizeRole::Metric);
+    m_fontLarge     = Theme::Font(Theme::FontSizeRole::Metric);
 
-    // Ensure layout is computed with scaled metrics
+    HWND bodyControls[] = {
+        m_chkAutoPower, m_chkStartup,
+        m_lblCpuTitle, m_lblCpuWatts, m_lblGpuTitle, m_lblGpuWatts,
+        m_chkAutoFan, m_lblFanStatus,
+        m_chkAutoRefresh, m_comboRefreshRate,
+        m_comboLedZone, m_comboLedMode, m_comboLedColor,
+        m_lblLedBrightness, m_lblLedSpeed, m_chkAutoLed,
+        m_lblPowerMode, m_comboPowerMode,
+        m_lblSleep, m_comboSleep,
+        m_lblDisplayTimeout, m_comboDisplayTimeout,
+        m_lblCpuMinTitle, m_lblCpuMinVal,
+        m_lblCpuMaxTitle, m_lblCpuMaxVal
+    };
+    for (HWND h : bodyControls) {
+        if (h) SetControlFont(h, m_fontNormal);
+    }
+
+    if (m_lblGpuModeDesc)   SetControlFont(m_lblGpuModeDesc, m_fontSmall);
+    if (m_lblRefreshStatus) SetControlFont(m_lblRefreshStatus, m_fontSmall);
+
+    bool isLight = (Theme::Current() == Theme::ThemeId::Solarized);
+    if (m_hwnd) {
+        SetWindowTheme(m_hwnd, isLight ? L"Explorer" : L"DarkMode_Explorer", nullptr);
+    }
+
+    HWND combos[] = {
+        m_comboRefreshRate, m_comboLedZone, m_comboLedMode, m_comboLedColor,
+        m_comboPowerMode, m_comboSleep, m_comboDisplayTimeout
+    };
+    int closedFaceH = ScaleY(22);
+    int dropRowH    = ScaleY(24);
+    for (HWND hc : combos) {
+        if (hc) {
+            SetWindowTheme(hc, isLight ? L"CFD" : L"DarkMode_CFD", nullptr);
+            SendMessageW(hc, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), closedFaceH);
+            SendMessageW(hc, CB_SETITEMHEIGHT, 0, dropRowH);
+        }
+    }
+}
+
+void UI::CreateControls() {
     if (m_layout.clientWidth == 0 || m_layout.clientHeight == 0) {
         RECT clientRect;
         GetClientRect(m_hwnd, &clientRect);
@@ -988,18 +1207,21 @@ void UI::CreateControls() {
     const auto& L = m_layout;
 
     auto SetupOwnerDrawButton = [this](HWND btn) {
-        if (btn) {
-            SetWindowSubclass(btn, ButtonSubclassProc, 0, reinterpret_cast<DWORD_PTR>(this));
-        }
+        if (btn) SetWindowSubclass(btn, ButtonSubclassProc, 0, reinterpret_cast<DWORD_PTR>(this));
     };
-
     auto SetupCheckbox = [this](HWND chk) {
-        if (chk) {
-            SetWindowSubclass(chk, CheckboxSubclassProc, 0, reinterpret_cast<DWORD_PTR>(this));
-        }
+        if (chk) SetWindowSubclass(chk, CheckboxSubclassProc, 0, reinterpret_cast<DWORD_PTR>(this));
+    };
+    auto SetupCombo = [this](HWND cmb) {
+        if (cmb) SetWindowSubclass(cmb, ComboSubclassProc, 0, reinterpret_cast<DWORD_PTR>(this));
+    };
+    auto SetupSlider = [this](HWND sld) {
+        if (sld) SetWindowSubclass(sld, SliderSubclassProc, 0, reinterpret_cast<DWORD_PTR>(this));
     };
 
-    // ===== Profile Segmented Switcher & Global Switches =====
+    constexpr DWORD kComboStyle = WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL;
+
+    // ===== Top Command Header =====
     m_btnProfileToggle = CreateWindowExW(0, L"BUTTON", L"",
         WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
         L.rProfileToggle.left, L.rProfileToggle.top,
@@ -1007,30 +1229,27 @@ void UI::CreateControls() {
         m_hwnd, reinterpret_cast<HMENU>(IDC_PROFILE_TOGGLE), m_hInstance, nullptr);
     SetupOwnerDrawButton(m_btnProfileToggle);
 
-    m_chkAutoPower = CreateWindowExW(0, L"BUTTON", L"Auto AC / Battery Switch",
+    m_chkAutoPower = CreateWindowExW(0, L"BUTTON", L"Auto AC / Battery",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
         L.rChkAutoPower.left, L.rChkAutoPower.top,
         L.rChkAutoPower.right - L.rChkAutoPower.left, L.rChkAutoPower.bottom - L.rChkAutoPower.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_CHK_AUTO_POWER), m_hInstance, nullptr);
-    SetControlFont(m_chkAutoPower, m_fontNormal);
     SetupCheckbox(m_chkAutoPower);
     SendMessage(m_chkAutoPower, BM_SETCHECK, BST_CHECKED, 0);
 
-    m_chkStartup = CreateWindowExW(0, L"BUTTON", L"Run on Windows Startup",
+    m_chkStartup = CreateWindowExW(0, L"BUTTON", L"Start at Login",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
         L.rChkStartup.left, L.rChkStartup.top,
         L.rChkStartup.right - L.rChkStartup.left, L.rChkStartup.bottom - L.rChkStartup.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_CHK_STARTUP), m_hInstance, nullptr);
-    SetControlFont(m_chkStartup, m_fontNormal);
     SetupCheckbox(m_chkStartup);
 
     // ===== Section 1: Hardware Power Limits =====
-    m_lblCpuTitle = CreateWindowExW(0, L"STATIC", L"CPU PL1 Limit:",
-        WS_CHILD | WS_VISIBLE | SS_LEFT,
+    m_lblCpuTitle = CreateWindowExW(0, L"STATIC", L"CPU Power Target:",
+        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
         L.rLblCpuTitle.left, L.rLblCpuTitle.top,
         L.rLblCpuTitle.right - L.rLblCpuTitle.left, L.rLblCpuTitle.bottom - L.rLblCpuTitle.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_STATIC_FAN_LABEL), m_hInstance, nullptr);
-    SetControlFont(m_lblCpuTitle, m_fontNormal);
 
     m_sliderCpu = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
         WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
@@ -1039,20 +1258,19 @@ void UI::CreateControls() {
         m_hwnd, reinterpret_cast<HMENU>(IDC_SLIDER_CPU), m_hInstance, nullptr);
     SendMessage(m_sliderCpu, TBM_SETRANGE, TRUE, MAKELPARAM(15, 125));
     SendMessage(m_sliderCpu, TBM_SETPOS, TRUE, 45);
+    SetupSlider(m_sliderCpu);
 
     m_lblCpuWatts = CreateWindowExW(0, L"STATIC", L"45 W",
-        WS_CHILD | WS_VISIBLE | SS_RIGHT,
+        WS_CHILD | WS_VISIBLE | SS_RIGHT | SS_CENTERIMAGE,
         L.rLblCpuWatts.left, L.rLblCpuWatts.top,
         L.rLblCpuWatts.right - L.rLblCpuWatts.left, L.rLblCpuWatts.bottom - L.rLblCpuWatts.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_LBL_CPU_WATTS), m_hInstance, nullptr);
-    SetControlFont(m_lblCpuWatts, m_fontNormal);
 
-    m_lblGpuTitle = CreateWindowExW(0, L"STATIC", L"GPU Power Limit:",
-        WS_CHILD | WS_VISIBLE | SS_LEFT,
+    m_lblGpuTitle = CreateWindowExW(0, L"STATIC", L"GPU TGP Ceiling:",
+        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
         L.rLblGpuTitle.left, L.rLblGpuTitle.top,
         L.rLblGpuTitle.right - L.rLblGpuTitle.left, L.rLblGpuTitle.bottom - L.rLblGpuTitle.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_STATIC_FAN_LABEL), m_hInstance, nullptr);
-    SetControlFont(m_lblGpuTitle, m_fontNormal);
 
     m_sliderGpu = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
         WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
@@ -1068,30 +1286,30 @@ void UI::CreateControls() {
     }
     SendMessage(m_sliderGpu, TBM_SETRANGE, TRUE, MAKELPARAM(40, maxGpuW));
     SendMessage(m_sliderGpu, TBM_SETPOS, TRUE, 80);
+    SetupSlider(m_sliderGpu);
 
     m_lblGpuWatts = CreateWindowExW(0, L"STATIC", L"80 W",
-        WS_CHILD | WS_VISIBLE | SS_RIGHT,
+        WS_CHILD | WS_VISIBLE | SS_RIGHT | SS_CENTERIMAGE,
         L.rLblGpuWatts.left, L.rLblGpuWatts.top,
         L.rLblGpuWatts.right - L.rLblGpuWatts.left, L.rLblGpuWatts.bottom - L.rLblGpuWatts.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_LBL_GPU_WATTS), m_hInstance, nullptr);
-    SetControlFont(m_lblGpuWatts, m_fontNormal);
 
-    m_btnApply = CreateWindowExW(0, L"BUTTON", L"Apply Power Limits",
+    m_btnApply = CreateWindowExW(0, L"BUTTON", L"Limits Active \u2713",
         WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
         L.rBtnApply.left, L.rBtnApply.top,
         L.rBtnApply.right - L.rBtnApply.left, L.rBtnApply.bottom - L.rBtnApply.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_BTN_APPLY), m_hInstance, nullptr);
     SetupOwnerDrawButton(m_btnApply);
 
-    // ===== Section 2: GPU Working Mode (B-09) =====
-    m_btnGpuAuto = CreateWindowExW(0, L"BUTTON", L"Auto (DDS)",
+    // ===== Section 2: GPU Working Mode =====
+    m_btnGpuAuto = CreateWindowExW(0, L"BUTTON", L"Auto DDS",
         WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
         L.rBtnGpuAuto.left, L.rBtnGpuAuto.top,
         L.rBtnGpuAuto.right - L.rBtnGpuAuto.left, L.rBtnGpuAuto.bottom - L.rBtnGpuAuto.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_RDO_GPU_AUTO), m_hInstance, nullptr);
     SetupOwnerDrawButton(m_btnGpuAuto);
 
-    m_btnGpuIntegrated = CreateWindowExW(0, L"BUTTON", L"Integrated",
+    m_btnGpuIntegrated = CreateWindowExW(0, L"BUTTON", L"Eco iGPU",
         WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
         L.rBtnGpuIntegrated.left, L.rBtnGpuIntegrated.top,
         L.rBtnGpuIntegrated.right - L.rBtnGpuIntegrated.left, L.rBtnGpuIntegrated.bottom - L.rBtnGpuIntegrated.top,
@@ -1105,21 +1323,20 @@ void UI::CreateControls() {
         m_hwnd, reinterpret_cast<HMENU>(IDC_RDO_GPU_HYBRID), m_hInstance, nullptr);
     SetupOwnerDrawButton(m_btnGpuHybrid);
 
-    m_btnGpuDiscrete = CreateWindowExW(0, L"BUTTON", L"dGPU Only",
+    m_btnGpuDiscrete = CreateWindowExW(0, L"BUTTON", L"dGPU Direct",
         WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
         L.rBtnGpuDiscrete.left, L.rBtnGpuDiscrete.top,
         L.rBtnGpuDiscrete.right - L.rBtnGpuDiscrete.left, L.rBtnGpuDiscrete.bottom - L.rBtnGpuDiscrete.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_RDO_GPU_DISCRETE), m_hInstance, nullptr);
     SetupOwnerDrawButton(m_btnGpuDiscrete);
 
-    m_lblGpuModeDesc = CreateWindowExW(0, L"STATIC", L"Dynamic Display Switch (Advanced Optimus) enabled",
-        WS_CHILD | WS_VISIBLE | SS_LEFT,
+    m_lblGpuModeDesc = CreateWindowExW(0, L"STATIC", L"Optimus Hybrid: Automatic GPU switching per application",
+        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
         L.rLblGpuModeDesc.left, L.rLblGpuModeDesc.top,
         L.rLblGpuModeDesc.right - L.rLblGpuModeDesc.left, L.rLblGpuModeDesc.bottom - L.rLblGpuModeDesc.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_LBL_GPU_MODE_DESC), m_hInstance, nullptr);
-    SetControlFont(m_lblGpuModeDesc, m_fontSmall);
 
-    // ===== Section 2: Cooling & Fans =====
+    // ===== Section 3: Cooling & Fans =====
     m_btnFanSilent = CreateWindowExW(0, L"BUTTON", L"Silent",
         WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
         L.rBtnFanSilent.left, L.rBtnFanSilent.top,
@@ -1141,58 +1358,54 @@ void UI::CreateControls() {
         m_hwnd, reinterpret_cast<HMENU>(IDC_BTN_FAN_COOL), m_hInstance, nullptr);
     SetupOwnerDrawButton(m_btnFanCool);
 
-    m_btnFanMax = CreateWindowExW(0, L"BUTTON", L"Full Speed",
+    m_btnFanMax = CreateWindowExW(0, L"BUTTON", L"G-Mode",
         WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
         L.rBtnFanMax.left, L.rBtnFanMax.top,
         L.rBtnFanMax.right - L.rBtnFanMax.left, L.rBtnFanMax.bottom - L.rBtnFanMax.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_BTN_FAN_MAX), m_hInstance, nullptr);
     SetupOwnerDrawButton(m_btnFanMax);
 
-    m_chkAutoFan = CreateWindowExW(0, L"BUTTON", L"Auto Fan",
+    m_chkAutoFan = CreateWindowExW(0, L"BUTTON", L"Auto Curve",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
         L.rChkAutoFan.left, L.rChkAutoFan.top,
         L.rChkAutoFan.right - L.rChkAutoFan.left, L.rChkAutoFan.bottom - L.rChkAutoFan.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_CHK_AUTO_FAN), m_hInstance, nullptr);
-    SetControlFont(m_chkAutoFan, m_fontNormal);
     SetupCheckbox(m_chkAutoFan);
     SendMessage(m_chkAutoFan, BM_SETCHECK, BST_CHECKED, 0);
 
     m_sliderFan = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
-        WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
-        L.rSliderFan.left, L.rSliderFan.top,
-        L.rSliderFan.right - L.rSliderFan.left, L.rSliderFan.bottom - L.rSliderFan.top,
+        WS_CHILD | TBS_HORZ | TBS_NOTICKS,
+        0, 0, 0, 0,
         m_hwnd, reinterpret_cast<HMENU>(IDC_SLIDER_FAN), m_hInstance, nullptr);
     SendMessage(m_sliderFan, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
-    SendMessage(m_sliderFan, TBM_SETPOS, TRUE, 0);
+    SetupSlider(m_sliderFan);
 
-    m_lblFanStatus = CreateWindowExW(0, L"STATIC", L"Speed: 0% (Silent)",
-        WS_CHILD | WS_VISIBLE | SS_RIGHT,
+    m_lblFanStatus = CreateWindowExW(0, L"STATIC", L"BIOS Dynamic Thermal Curve",
+        WS_CHILD | WS_VISIBLE | SS_RIGHT | SS_CENTERIMAGE,
         L.rLblFanStatus.left, L.rLblFanStatus.top,
         L.rLblFanStatus.right - L.rLblFanStatus.left, L.rLblFanStatus.bottom - L.rLblFanStatus.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_STATIC_FAN_LABEL), m_hInstance, nullptr);
-    SetControlFont(m_lblFanStatus, m_fontNormal);
 
-    // ===== Section 3: Display Refresh Rate =====
-    m_chkAutoRefresh = CreateWindowExW(0, L"BUTTON", L"Auto Refresh Rate",
+    // ===== Section 4: Display Refresh Rate =====
+    m_chkAutoRefresh = CreateWindowExW(0, L"BUTTON", L"Auto Refresh",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
         L.rChkAutoRefresh.left, L.rChkAutoRefresh.top,
         L.rChkAutoRefresh.right - L.rChkAutoRefresh.left, L.rChkAutoRefresh.bottom - L.rChkAutoRefresh.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_CHK_AUTO_REFRESH), m_hInstance, nullptr);
-    SetControlFont(m_chkAutoRefresh, m_fontNormal);
     SetupCheckbox(m_chkAutoRefresh);
     SendMessage(m_chkAutoRefresh, BM_SETCHECK, BST_CHECKED, 0);
 
     m_comboRefreshRate = CreateWindowExW(0, L"COMBOBOX", L"",
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+        kComboStyle,
         L.rComboRefreshRate.left, L.rComboRefreshRate.top,
         L.rComboRefreshRate.right - L.rComboRefreshRate.left, L.rComboRefreshRate.bottom - L.rComboRefreshRate.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_COMBO_REFRESH), m_hInstance, nullptr);
-    SetControlFont(m_comboRefreshRate, m_fontNormal);
+    SetupCombo(m_comboRefreshRate);
 
+    int dispW = 2560, dispH = 1600;
     if (m_displayMgr) {
-        int w = 1920, h = 1080;
-        m_displayMgr->GetCurrentResolution(&w, &h);
-        auto rates = m_displayMgr->GetAvailableRefreshRates(w, h);
+        m_displayMgr->GetCurrentResolution(&dispW, &dispH);
+        auto rates = m_displayMgr->GetAvailableRefreshRates(dispW, dispH);
         int currentRate = m_displayMgr->GetCurrentRefreshRate();
         for (int r : rates) {
             std::wstring rStr = std::to_wstring(r) + L" Hz";
@@ -1201,24 +1414,26 @@ void UI::CreateControls() {
                 SendMessage(m_comboRefreshRate, CB_SETCURSEL, idx, 0);
             }
         }
+        if (SendMessage(m_comboRefreshRate, CB_GETCURSEL, 0, 0) == CB_ERR && !rates.empty()) {
+            SendMessage(m_comboRefreshRate, CB_SETCURSEL, 0, 0);
+        }
     }
-    // B-13: Initial state - auto is checked so combo should be disabled
     EnableWindow(m_comboRefreshRate, FALSE);
 
-    m_lblRefreshStatus = CreateWindowExW(0, L"STATIC", L"2560x1600 VRR G-Sync",
-        WS_CHILD | WS_VISIBLE | SS_LEFT,
+    std::wstring dispSpecStr = std::to_wstring(dispW) + L"\u00D7" + std::to_wstring(dispH) + L" G-Sync";
+    m_lblRefreshStatus = CreateWindowExW(0, L"STATIC", dispSpecStr.c_str(),
+        WS_CHILD | WS_VISIBLE | SS_RIGHT | SS_CENTERIMAGE,
         L.rLblDispSpec.left, L.rLblDispSpec.top,
         L.rLblDispSpec.right - L.rLblDispSpec.left, L.rLblDispSpec.bottom - L.rLblDispSpec.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_STATIC_FAN_LABEL), m_hInstance, nullptr);
-    SetControlFont(m_lblRefreshStatus, m_fontSmall);
 
-    // ===== Section 4: AlienFX Lighting Studio =====
+    // ===== Section 5: AlienFX Lighting Studio =====
     m_comboLedZone = CreateWindowExW(0, L"COMBOBOX", L"",
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+        kComboStyle,
         L.rComboLedZone.left, L.rComboLedZone.top,
         L.rComboLedZone.right - L.rComboLedZone.left, L.rComboLedZone.bottom - L.rComboLedZone.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_COMBO_LED_ZONE), m_hInstance, nullptr);
-    SetControlFont(m_comboLedZone, m_fontNormal);
+    SetupCombo(m_comboLedZone);
     SendMessage(m_comboLedZone, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"All Lighting Zones"));
     SendMessage(m_comboLedZone, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"RGB Keyboard"));
     SendMessage(m_comboLedZone, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Touchpad / Trackpad"));
@@ -1227,54 +1442,54 @@ void UI::CreateControls() {
     SendMessage(m_comboLedZone, CB_SETCURSEL, 0, 0);
 
     m_comboLedMode = CreateWindowExW(0, L"COMBOBOX", L"",
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+        kComboStyle,
         L.rComboLedMode.left, L.rComboLedMode.top,
         L.rComboLedMode.right - L.rComboLedMode.left, L.rComboLedMode.bottom - L.rComboLedMode.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_COMBO_LED_MODE), m_hInstance, nullptr);
-    SetControlFont(m_comboLedMode, m_fontNormal);
+    SetupCombo(m_comboLedMode);
     SendMessage(m_comboLedMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Static (Solid Color)"));
     SendMessage(m_comboLedMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Breathing (Pulse)"));
     SendMessage(m_comboLedMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Rainbow Wave"));
     SendMessage(m_comboLedMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Spectrum Cycle"));
     SendMessage(m_comboLedMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Color Pulse / Flash"));
     SendMessage(m_comboLedMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Morph (Dual Color)"));
-    SendMessage(m_comboLedMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Scanner (AWCC Night Rider)"));
+    SendMessage(m_comboLedMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Scanner (Night Rider)"));
     SendMessage(m_comboLedMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Laser Burst (AWCC)"));
     SendMessage(m_comboLedMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Cyber Neon Wave"));
     SendMessage(m_comboLedMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Stealth Night Dim"));
     SendMessage(m_comboLedMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"LEDs Off"));
-    SendMessage(m_comboLedMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Music: Audio Visualizer EQ"));
+    SendMessage(m_comboLedMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Music: Visualizer EQ"));
     SendMessage(m_comboLedMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Music: Bass Beat Pulse"));
-    SendMessage(m_comboLedMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Music: Audio Reactive Wave"));
-    SendMessage(m_comboLedMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Ambient: Screen Ambilight"));
-    SendMessage(m_comboLedMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Ambient: Screen Multi-Zone"));
+    SendMessage(m_comboLedMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Music: Reactive Wave"));
+    SendMessage(m_comboLedMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Ambient: Screen Sync"));
+    SendMessage(m_comboLedMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Ambient: Multi-Zone"));
     SendMessage(m_comboLedMode, CB_SETCURSEL, 0, 0);
 
     m_comboLedColor = CreateWindowExW(0, L"COMBOBOX", L"",
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+        kComboStyle,
         L.rComboLedColor.left, L.rComboLedColor.top,
         L.rComboLedColor.right - L.rComboLedColor.left, L.rComboLedColor.bottom - L.rComboLedColor.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_COMBO_LED_COLOR), m_hInstance, nullptr);
-    SetControlFont(m_comboLedColor, m_fontNormal);
-    SendMessage(m_comboLedColor, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Alien Cyan (#00B4FF)"));
-    SendMessage(m_comboLedColor, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Deep Blue (#0040FF)"));
-    SendMessage(m_comboLedColor, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Neon Red (#FF0033)"));
-    SendMessage(m_comboLedColor, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Emerald Green (#00FF66)"));
-    SendMessage(m_comboLedColor, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Cyber Magenta (#FF007F)"));
-    SendMessage(m_comboLedColor, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Solar Yellow (#FFCC00)"));
-    SendMessage(m_comboLedColor, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Amber Orange (#FF6600)"));
-    SendMessage(m_comboLedColor, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Pure White (#FFFFFF)"));
+    SetupCombo(m_comboLedColor);
+    SendMessage(m_comboLedColor, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Alien Cyan"));
+    SendMessage(m_comboLedColor, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Deep Blue"));
+    SendMessage(m_comboLedColor, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Neon Red"));
+    SendMessage(m_comboLedColor, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Emerald Green"));
+    SendMessage(m_comboLedColor, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Cyber Magenta"));
+    SendMessage(m_comboLedColor, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Solar Yellow"));
+    SendMessage(m_comboLedColor, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Amber Orange"));
+    SendMessage(m_comboLedColor, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Pure White"));
     SendMessage(m_comboLedColor, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Custom RGB..."));
     SendMessage(m_comboLedColor, CB_SETCURSEL, 0, 0);
 
-    m_btnPickColor = CreateWindowExW(0, L"BUTTON", L"Pick Custom...",
+    m_btnPickColor = CreateWindowExW(0, L"BUTTON", L"Custom...",
         WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
         L.rBtnPickColor.left, L.rBtnPickColor.top,
         L.rBtnPickColor.right - L.rBtnPickColor.left, L.rBtnPickColor.bottom - L.rBtnPickColor.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_BTN_LED_PICK_COLOR), m_hInstance, nullptr);
     SetupOwnerDrawButton(m_btnPickColor);
 
-    m_btnApplyLed = CreateWindowExW(0, L"BUTTON", L"Apply Lighting",
+    m_btnApplyLed = CreateWindowExW(0, L"BUTTON", L"Apply FX",
         WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
         L.rBtnApplyLed.left, L.rBtnApplyLed.top,
         L.rBtnApplyLed.right - L.rBtnApplyLed.left, L.rBtnApplyLed.bottom - L.rBtnApplyLed.top,
@@ -1282,11 +1497,10 @@ void UI::CreateControls() {
     SetupOwnerDrawButton(m_btnApplyLed);
 
     m_lblLedBrightness = CreateWindowExW(0, L"STATIC", L"Brightness: 100%",
-        WS_CHILD | WS_VISIBLE | SS_LEFT,
+        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
         L.rLblLedBrightness.left, L.rLblLedBrightness.top,
         L.rLblLedBrightness.right - L.rLblLedBrightness.left, L.rLblLedBrightness.bottom - L.rLblLedBrightness.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_LBL_LED_BRIGHTNESS), m_hInstance, nullptr);
-    SetControlFont(m_lblLedBrightness, m_fontNormal);
 
     m_sliderLedBrightness = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
         WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
@@ -1295,13 +1509,13 @@ void UI::CreateControls() {
         m_hwnd, reinterpret_cast<HMENU>(IDC_SLIDER_LED_BRIGHTNESS), m_hInstance, nullptr);
     SendMessage(m_sliderLedBrightness, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
     SendMessage(m_sliderLedBrightness, TBM_SETPOS, TRUE, 100);
+    SetupSlider(m_sliderLedBrightness);
 
-    m_lblLedSpeed = CreateWindowExW(0, L"STATIC", L"Speed: 7 (Fast)",
-        WS_CHILD | WS_VISIBLE | SS_LEFT,
+    m_lblLedSpeed = CreateWindowExW(0, L"STATIC", L"Tempo: 7 (Fast)",
+        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
         L.rLblLedSpeed.left, L.rLblLedSpeed.top,
         L.rLblLedSpeed.right - L.rLblLedSpeed.left, L.rLblLedSpeed.bottom - L.rLblLedSpeed.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_LBL_LED_SPEED), m_hInstance, nullptr);
-    SetControlFont(m_lblLedSpeed, m_fontNormal);
 
     m_sliderLedSpeed = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
         WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
@@ -1310,15 +1524,29 @@ void UI::CreateControls() {
         m_hwnd, reinterpret_cast<HMENU>(IDC_SLIDER_LED_SPEED), m_hInstance, nullptr);
     SendMessage(m_sliderLedSpeed, TBM_SETRANGE, TRUE, MAKELPARAM(1, 10));
     SendMessage(m_sliderLedSpeed, TBM_SETPOS, TRUE, 7);
+    SetupSlider(m_sliderLedSpeed);
 
-    m_chkAutoLed = CreateWindowExW(0, L"BUTTON", L"Auto LEDs",
+    m_chkAutoLed = CreateWindowExW(0, L"BUTTON", L"Eco LEDs on Battery",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
         L.rChkAutoLed.left, L.rChkAutoLed.top,
         L.rChkAutoLed.right - L.rChkAutoLed.left, L.rChkAutoLed.bottom - L.rChkAutoLed.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_CHK_AUTO_LED), m_hInstance, nullptr);
-    SetControlFont(m_chkAutoLed, m_fontNormal);
     SetupCheckbox(m_chkAutoLed);
     SendMessage(m_chkAutoLed, BM_SETCHECK, BST_CHECKED, 0);
+
+    m_btnLedFetch = CreateWindowExW(0, L"BUTTON", L"AWCC Presets \u25BE",
+        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        L.rBtnLedFetch.left, L.rBtnLedFetch.top,
+        L.rBtnLedFetch.right - L.rBtnLedFetch.left, L.rBtnLedFetch.bottom - L.rBtnLedFetch.top,
+        m_hwnd, reinterpret_cast<HMENU>(IDC_BTN_LED_FETCH), m_hInstance, nullptr);
+    SetupOwnerDrawButton(m_btnLedFetch);
+
+    m_btnLedRestore = CreateWindowExW(0, L"BUTTON", L"Default Cyan",
+        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        L.rBtnLedRestore.left, L.rBtnLedRestore.top,
+        L.rBtnLedRestore.right - L.rBtnLedRestore.left, L.rBtnLedRestore.bottom - L.rBtnLedRestore.top,
+        m_hwnd, reinterpret_cast<HMENU>(IDC_BTN_LED_RESTORE), m_hInstance, nullptr);
+    SetupOwnerDrawButton(m_btnLedRestore);
 
     m_btnLedOn = CreateWindowExW(0, L"BUTTON", L"All ON",
         WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
@@ -1327,66 +1555,50 @@ void UI::CreateControls() {
         m_hwnd, reinterpret_cast<HMENU>(IDC_BTN_LED_ON), m_hInstance, nullptr);
     SetupOwnerDrawButton(m_btnLedOn);
 
-    m_btnLedOff = CreateWindowExW(0, L"BUTTON", L"Turn Off",
-        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-        L.rBtnLedOff.left, L.rBtnLedOff.top,
-        L.rBtnLedOff.right - L.rBtnLedOff.left, L.rBtnLedOff.bottom - L.rBtnLedOff.top,
-        m_hwnd, reinterpret_cast<HMENU>(IDC_BTN_LED_OFF), m_hInstance, nullptr);
-    SetupOwnerDrawButton(m_btnLedOff);
-
-    m_btnLedRainbow = CreateWindowExW(0, L"BUTTON", L"Rainbow",
+    m_btnLedRainbow = CreateWindowExW(0, L"BUTTON", L"Rainbow Wave",
         WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
         L.rBtnLedRainbow.left, L.rBtnLedRainbow.top,
         L.rBtnLedRainbow.right - L.rBtnLedRainbow.left, L.rBtnLedRainbow.bottom - L.rBtnLedRainbow.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_BTN_LED_RAINBOW), m_hInstance, nullptr);
     SetupOwnerDrawButton(m_btnLedRainbow);
 
-    m_btnLedFetch = CreateWindowExW(0, L"BUTTON", L"Sync FX",
+    m_btnLedOff = CreateWindowExW(0, L"BUTTON", L"Blackout",
         WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-        L.rBtnLedFetch.left, L.rBtnLedFetch.top,
-        L.rBtnLedFetch.right - L.rBtnLedFetch.left, L.rBtnLedFetch.bottom - L.rBtnLedFetch.top,
-        m_hwnd, reinterpret_cast<HMENU>(IDC_BTN_LED_FETCH), m_hInstance, nullptr);
-    SetupOwnerDrawButton(m_btnLedFetch);
+        L.rBtnLedOff.left, L.rBtnLedOff.top,
+        L.rBtnLedOff.right - L.rBtnLedOff.left, L.rBtnLedOff.bottom - L.rBtnLedOff.top,
+        m_hwnd, reinterpret_cast<HMENU>(IDC_BTN_LED_OFF), m_hInstance, nullptr);
+    SetupOwnerDrawButton(m_btnLedOff);
 
-    m_btnLedRestore = CreateWindowExW(0, L"BUTTON", L"Restore",
-        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-        L.rBtnLedRestore.left, L.rBtnLedRestore.top,
-        L.rBtnLedRestore.right - L.rBtnLedRestore.left, L.rBtnLedRestore.bottom - L.rBtnLedRestore.top,
-        m_hwnd, reinterpret_cast<HMENU>(IDC_BTN_LED_RESTORE), m_hInstance, nullptr);
-    SetupOwnerDrawButton(m_btnLedRestore);
-
-    // ===== Section 7: Windows Power Controls (B-09) =====
+    // ===== Section 7: Windows Power Controls =====
     m_lblPowerMode = CreateWindowExW(0, L"STATIC", L"Power Mode:",
-        WS_CHILD | WS_VISIBLE | SS_LEFT,
+        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
         L.rLblPowerMode.left, L.rLblPowerMode.top,
         L.rLblPowerMode.right - L.rLblPowerMode.left, L.rLblPowerMode.bottom - L.rLblPowerMode.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_LBL_POWERMODE), m_hInstance, nullptr);
-    SetControlFont(m_lblPowerMode, m_fontNormal);
 
     m_comboPowerMode = CreateWindowExW(0, L"COMBOBOX", L"",
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+        kComboStyle,
         L.rComboPowerMode.left, L.rComboPowerMode.top,
         L.rComboPowerMode.right - L.rComboPowerMode.left, L.rComboPowerMode.bottom - L.rComboPowerMode.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_COMBO_POWERMODE), m_hInstance, nullptr);
-    SetControlFont(m_comboPowerMode, m_fontNormal);
+    SetupCombo(m_comboPowerMode);
     SendMessageW(m_comboPowerMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Best Power Efficiency"));
     SendMessageW(m_comboPowerMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Balanced"));
     SendMessageW(m_comboPowerMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Best Performance"));
     SendMessageW(m_comboPowerMode, CB_SETCURSEL, 1, 0);
 
     m_lblSleep = CreateWindowExW(0, L"STATIC", L"Sleep After:",
-        WS_CHILD | WS_VISIBLE | SS_LEFT,
+        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
         L.rLblSleepTitle.left, L.rLblSleepTitle.top,
         L.rLblSleepTitle.right - L.rLblSleepTitle.left, L.rLblSleepTitle.bottom - L.rLblSleepTitle.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_LBL_SLEEP), m_hInstance, nullptr);
-    SetControlFont(m_lblSleep, m_fontNormal);
 
     m_comboSleep = CreateWindowExW(0, L"COMBOBOX", L"",
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+        kComboStyle,
         L.rComboSleep.left, L.rComboSleep.top,
         L.rComboSleep.right - L.rComboSleep.left, L.rComboSleep.bottom - L.rComboSleep.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_COMBO_SLEEP), m_hInstance, nullptr);
-    SetControlFont(m_comboSleep, m_fontNormal);
+    SetupCombo(m_comboSleep);
     SendMessageW(m_comboSleep, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Never"));
     SendMessageW(m_comboSleep, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"10 min"));
     SendMessageW(m_comboSleep, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"20 min"));
@@ -1394,19 +1606,18 @@ void UI::CreateControls() {
     SendMessageW(m_comboSleep, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"60 min"));
     SendMessageW(m_comboSleep, CB_SETCURSEL, 2, 0);
 
-    m_lblDisplayTimeout = CreateWindowExW(0, L"STATIC", L"Display Off:",
-        WS_CHILD | WS_VISIBLE | SS_LEFT,
+    m_lblDisplayTimeout = CreateWindowExW(0, L"STATIC", L"Screen Off:",
+        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
         L.rLblDisplayTimeoutTitle.left, L.rLblDisplayTimeoutTitle.top,
         L.rLblDisplayTimeoutTitle.right - L.rLblDisplayTimeoutTitle.left, L.rLblDisplayTimeoutTitle.bottom - L.rLblDisplayTimeoutTitle.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_LBL_DISPLAY_TO), m_hInstance, nullptr);
-    SetControlFont(m_lblDisplayTimeout, m_fontNormal);
 
     m_comboDisplayTimeout = CreateWindowExW(0, L"COMBOBOX", L"",
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+        kComboStyle,
         L.rComboDisplayTimeout.left, L.rComboDisplayTimeout.top,
         L.rComboDisplayTimeout.right - L.rComboDisplayTimeout.left, L.rComboDisplayTimeout.bottom - L.rComboDisplayTimeout.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_COMBO_DISPLAY), m_hInstance, nullptr);
-    SetControlFont(m_comboDisplayTimeout, m_fontNormal);
+    SetupCombo(m_comboDisplayTimeout);
     SendMessageW(m_comboDisplayTimeout, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Never"));
     SendMessageW(m_comboDisplayTimeout, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"5 min"));
     SendMessageW(m_comboDisplayTimeout, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"10 min"));
@@ -1415,11 +1626,10 @@ void UI::CreateControls() {
     SendMessageW(m_comboDisplayTimeout, CB_SETCURSEL, 1, 0);
 
     m_lblCpuMinTitle = CreateWindowExW(0, L"STATIC", L"CPU Min State:",
-        WS_CHILD | WS_VISIBLE | SS_LEFT,
+        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
         L.rLblCpuMinTitle.left, L.rLblCpuMinTitle.top,
         L.rLblCpuMinTitle.right - L.rLblCpuMinTitle.left, L.rLblCpuMinTitle.bottom - L.rLblCpuMinTitle.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_STATIC_FAN_LABEL), m_hInstance, nullptr);
-    SetControlFont(m_lblCpuMinTitle, m_fontNormal);
 
     m_sliderCpuMin = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
         WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
@@ -1428,20 +1638,19 @@ void UI::CreateControls() {
         m_hwnd, reinterpret_cast<HMENU>(IDC_SLIDER_CPU_MIN), m_hInstance, nullptr);
     SendMessageW(m_sliderCpuMin, TBM_SETRANGE, TRUE, MAKELPARAM(5, 100));
     SendMessageW(m_sliderCpuMin, TBM_SETPOS, TRUE, 5);
+    SetupSlider(m_sliderCpuMin);
 
     m_lblCpuMinVal = CreateWindowExW(0, L"STATIC", L"5%",
-        WS_CHILD | WS_VISIBLE | SS_RIGHT,
+        WS_CHILD | WS_VISIBLE | SS_RIGHT | SS_CENTERIMAGE,
         L.rLblCpuMinVal.left, L.rLblCpuMinVal.top,
         L.rLblCpuMinVal.right - L.rLblCpuMinVal.left, L.rLblCpuMinVal.bottom - L.rLblCpuMinVal.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_LBL_CPU_MIN), m_hInstance, nullptr);
-    SetControlFont(m_lblCpuMinVal, m_fontNormal);
 
     m_lblCpuMaxTitle = CreateWindowExW(0, L"STATIC", L"CPU Max State:",
-        WS_CHILD | WS_VISIBLE | SS_LEFT,
+        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
         L.rLblCpuMaxTitle.left, L.rLblCpuMaxTitle.top,
         L.rLblCpuMaxTitle.right - L.rLblCpuMaxTitle.left, L.rLblCpuMaxTitle.bottom - L.rLblCpuMaxTitle.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_STATIC_FAN_LABEL), m_hInstance, nullptr);
-    SetControlFont(m_lblCpuMaxTitle, m_fontNormal);
 
     m_sliderCpuMax = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
         WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
@@ -1450,16 +1659,16 @@ void UI::CreateControls() {
         m_hwnd, reinterpret_cast<HMENU>(IDC_SLIDER_CPU_MAX), m_hInstance, nullptr);
     SendMessageW(m_sliderCpuMax, TBM_SETRANGE, TRUE, MAKELPARAM(5, 100));
     SendMessageW(m_sliderCpuMax, TBM_SETPOS, TRUE, 100);
+    SetupSlider(m_sliderCpuMax);
 
     m_lblCpuMaxVal = CreateWindowExW(0, L"STATIC", L"100%",
-        WS_CHILD | WS_VISIBLE | SS_RIGHT,
+        WS_CHILD | WS_VISIBLE | SS_RIGHT | SS_CENTERIMAGE,
         L.rLblCpuMaxVal.left, L.rLblCpuMaxVal.top,
         L.rLblCpuMaxVal.right - L.rLblCpuMaxVal.left, L.rLblCpuMaxVal.bottom - L.rLblCpuMaxVal.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_LBL_CPU_MAX), m_hInstance, nullptr);
-    SetControlFont(m_lblCpuMaxVal, m_fontSmall);
 
     // ===== Section 8: Theme Swatch Selector =====
-    const wchar_t* themeNames[5] = { L"Cyberpunk", L"Stealth", L"Spectrum", L"Phosphor", L"Solarized" };
+    const wchar_t* themeNames[5] = { L"Cyberpunk", L"Cryo Stealth", L"Spectrum", L"Phosphor", L"Solarized" };
     for (int i = 0; i < 5; ++i) {
         m_btnThemeSwatches[i] = CreateWindowExW(0, L"BUTTON", themeNames[i],
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
@@ -1469,7 +1678,14 @@ void UI::CreateControls() {
         SetupOwnerDrawButton(m_btnThemeSwatches[i]);
     }
 
-    // Chrome buttons: Theme cycle, compact mode toggle, and compact close button
+    // Chrome buttons
+    m_btnPin = CreateWindowExW(0, L"BUTTON", L"PIN",
+        WS_CHILD | (m_compactMode ? WS_VISIBLE : 0) | BS_OWNERDRAW,
+        L.rBtnPin.left, L.rBtnPin.top,
+        L.rBtnPin.right - L.rBtnPin.left, L.rBtnPin.bottom - L.rBtnPin.top,
+        m_hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_PIN)), m_hInstance, nullptr);
+    SetupOwnerDrawButton(m_btnPin);
+
     m_btnClose = CreateWindowExW(0, L"BUTTON", L"\u2715",
         WS_CHILD | (m_compactMode ? WS_VISIBLE : 0) | BS_OWNERDRAW,
         L.rCloseBtn.left, L.rCloseBtn.top,
@@ -1491,75 +1707,119 @@ void UI::CreateControls() {
         m_hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_THEME_CYCLE)), m_hInstance, nullptr);
     SetupOwnerDrawButton(m_btnTheme);
 
-    // Initialize Tooltip controller for rich hover feedback
+    RefreshFonts();
+
+    // Tooltips
     m_hwndTooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASS, nullptr,
         WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
         CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
         m_hwnd, nullptr, m_hInstance, nullptr);
     if (m_hwndTooltip) {
         SetWindowPos(m_hwndTooltip, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        if (m_btnTheme) AddTooltip(m_btnTheme, L"Cycle Interface Theme (Cyberpunk, Stealth, Spectrum, Phosphor, Solarized, Legacy)");
-        if (m_btnCompact) AddTooltip(m_btnCompact, L"Toggle Compact / Expanded Floating Widget");
-        if (m_btnClose) AddTooltip(m_btnClose, L"Close / Hide to System Tray");
-        AddTooltip(m_btnProfileToggle, L"Switch between Maximum Performance (unthrottled) and Battery Saver profiles");
-        AddTooltip(m_chkAutoPower, L"Automatically switch power profiles when AC charger is connected or disconnected");
-        AddTooltip(m_chkStartup, L"Launch Power Configurator minimized in hidden icons on Windows login");
-        AddTooltip(m_btnFanSilent, L"Silent: low noise profile for office work and media playback");
-        AddTooltip(m_btnFanBalanced, L"Balanced: dynamic cooling curve according to hardware load");
-        AddTooltip(m_btnFanCool, L"Cool: aggressive thermal cooling for sustained heavy workloads");
-        AddTooltip(m_btnFanMax, L"Full Speed (G-Mode): maximum 100% fan RPM for gaming sessions");
-        AddTooltip(m_chkAutoFan, L"Enable automated firmware/BIOS thermal fan curve");
-        AddTooltip(m_sliderFan, L"Manually adjust custom fan speed percentage (0-100%)");
-        AddTooltip(m_sliderCpu, L"Adjust Intel Core Ultra CPU sustained PL1 power limit (15W - 125W)");
-        AddTooltip(m_sliderGpu, L"Adjust NVIDIA RTX GPU TGP dynamic boost power ceiling (40W - 175W)");
-        AddTooltip(m_btnApply, L"Apply hardware CPU and GPU power limits to EC and NVML");
-        AddTooltip(m_chkAutoRefresh, L"Automatically switch refresh rate (240Hz on AC, 60Hz on Battery)");
-        AddTooltip(m_comboRefreshRate, L"Manually override display panel refresh rate");
-        AddTooltip(m_comboLedZone, L"Select lighting zone: All Zones, RGB Keyboard, Trackpad, Rear Logo, or Power Button");
-        AddTooltip(m_comboLedMode, L"Select lighting animation effect: Static, Breathing, Rainbow, Wave, Pulse, Morph, or Off");
-        AddTooltip(m_comboLedColor, L"Select color preset (Alien Cyan, Deep Blue, Neon Red, etc.) or Custom");
-        AddTooltip(m_btnPickColor, L"Open full Windows RGB color picker palette");
-        AddTooltip(m_btnApplyLed, L"Transmit USB HID lighting packets to AlienFX microcontrollers");
-        AddTooltip(m_sliderLedBrightness, L"Adjust AlienFX LED brightness level (0% to 100%)");
-        AddTooltip(m_sliderLedSpeed, L"Adjust animation wave/pulse tempo speed (1 = Slowest, 10 = Fastest)");
-        AddTooltip(m_chkAutoLed, L"Turn off LEDs on battery power to maximize battery runtime");
-        AddTooltip(m_btnLedOn, L"Turn on all lighting zones immediately");
-        AddTooltip(m_btnLedOff, L"Completely turn off all RGB lighting zones");
-        AddTooltip(m_btnLedRainbow, L"Activate full-spectrum dynamic Rainbow Wave across all zones");
-        AddTooltip(m_btnLedRestore, L"Restore default Alienware Cyan performance lighting profile");
-        AddTooltip(m_btnLedFetch, L"Fetch & synchronize profiles from AlienFX Tools and Alienware Command Center");
+        AddTooltip(m_btnTheme, L"Cycle Interface Theme (Cryo Stealth, Cyberpunk, Spectrum, Phosphor, Solarized)");
+        AddTooltip(m_btnCompact, L"Toggle Compact Floating Mini-HUD");
+        AddTooltip(m_btnPin, L"Pin / Unpin Always-on-Top Overlay");
+        AddTooltip(m_btnClose, L"Hide to System Tray");
+        AddTooltip(m_btnProfileToggle, L"Switch between Eco Battery Saver and Unleashed Performance Mode");
+        AddTooltip(m_chkAutoPower, L"Automatically switch profiles when AC power is plugged or unplugged");
+        AddTooltip(m_chkStartup, L"Launch Power Configurator silently in system tray at Windows sign-in");
+        AddTooltip(m_btnFanSilent, L"Silent: ultra-quiet acoustic thermal curve");
+        AddTooltip(m_btnFanBalanced, L"Balanced: dynamic BIOS load regulation");
+        AddTooltip(m_btnFanCool, L"Cool: unlocks Alienware Performance EC profile (135W TGP) with dynamic cooling");
+        AddTooltip(m_btnFanMax, L"G-Mode: 100% full-speed GameShift fans and maximum thermal headroom");
+        AddTooltip(m_chkAutoFan, L"Allow firmware thermal controller to regulate fan RPM dynamically");
+        AddTooltip(m_sliderCpu, L"Configure CPU sustained power / boost profile (15W - 125W)");
+        AddTooltip(m_sliderGpu, L"Configure NVIDIA RTX GPU TGP ceiling via Alienware EC & NVML");
+        AddTooltip(m_btnApply, L"Re-apply CPU and GPU power limits immediately");
+        AddTooltip(m_chkAutoRefresh, L"Automatically switch display between 240Hz on AC and 60Hz on Battery");
+        AddTooltip(m_comboRefreshRate, L"Select manual panel refresh rate");
+        AddTooltip(m_comboLedZone, L"Select AlienFX zone (All Zones, Keyboard, Trackpad, Rear Logo, Power Button)");
+        AddTooltip(m_comboLedMode, L"Select hardware effect, live WASAPI audio visualizer, or DWM screen ambilight");
+        AddTooltip(m_comboLedColor, L"Choose lighting color preset or custom RGB");
+        AddTooltip(m_btnPickColor, L"Open full RGB color palette");
+        AddTooltip(m_btnApplyLed, L"Apply lighting settings to AlienFX controllers");
+        AddTooltip(m_btnLedFetch, L"Load profiles from AlienFX Tools & Alienware Command Center");
+        AddTooltip(m_btnLedRestore, L"Restore signature Alienware Cryo-Cyan lighting");
+        AddTooltip(m_btnLedOn, L"Turn on all lighting zones");
+        AddTooltip(m_btnLedRainbow, L"Activate Rainbow Wave across all zones");
+        AddTooltip(m_btnLedOff, L"Turn off all RGB lighting zones");
     }
 
-    // Initialize slider animation tracking states
-    m_animCpu.hwnd = m_sliderCpu;
-    m_animCpu.currentPos = 45.0f;
-    m_animCpu.targetPos = 45.0f;
-
-    m_animGpu.hwnd = m_sliderGpu;
-    m_animGpu.currentPos = 80.0f;
-    m_animGpu.targetPos = 80.0f;
-
-    m_animFan.hwnd = m_sliderFan;
-    m_animFan.currentPos = 0.0f;
-    m_animFan.targetPos = 0.0f;
-
-    m_animLedBrightness.hwnd = m_sliderLedBrightness;
-    m_animLedBrightness.currentPos = 100.0f;
-    m_animLedBrightness.targetPos = 100.0f;
-
-    m_animLedSpeed.hwnd = m_sliderLedSpeed;
-    m_animLedSpeed.currentPos = 7.0f;
-    m_animLedSpeed.targetPos = 7.0f;
-
-    m_animCpuMin.hwnd = m_sliderCpuMin;
-    m_animCpuMin.currentPos = 5.0f;
-    m_animCpuMin.targetPos = 5.0f;
-
-    m_animCpuMax.hwnd = m_sliderCpuMax;
-    m_animCpuMax.currentPos = 100.0f;
-    m_animCpuMax.targetPos = 100.0f;
+    m_animCpu.hwnd = m_sliderCpu;                 m_animCpu.currentPos = 45.0f;           m_animCpu.targetPos = 45.0f;
+    m_animGpu.hwnd = m_sliderGpu;                 m_animGpu.currentPos = 80.0f;           m_animGpu.targetPos = 80.0f;
+    m_animFan.hwnd = m_sliderFan;                 m_animFan.currentPos = 0.0f;            m_animFan.targetPos = 0.0f;
+    m_animLedBrightness.hwnd = m_sliderLedBrightness; m_animLedBrightness.currentPos = 100.0f; m_animLedBrightness.targetPos = 100.0f;
+    m_animLedSpeed.hwnd = m_sliderLedSpeed;       m_animLedSpeed.currentPos = 7.0f;       m_animLedSpeed.targetPos = 7.0f;
+    m_animCpuMin.hwnd = m_sliderCpuMin;           m_animCpuMin.currentPos = 5.0f;         m_animCpuMin.targetPos = 5.0f;
+    m_animCpuMax.hwnd = m_sliderCpuMax;           m_animCpuMax.currentPos = 100.0f;       m_animCpuMax.targetPos = 100.0f;
 
     LayoutControls();
+}
+
+void UI::DrawTelemetryCard(HDC hdc, const RECT& rect, const wchar_t* title, const wchar_t* badgeText,
+                           const wchar_t* heroValue, double gaugePercent, COLORREF accentColor,
+                           const wchar_t* row1Key, const wchar_t* row1Val,
+                           const wchar_t* row2Key, const wchar_t* row2Val,
+                           const wchar_t* row3Key, const wchar_t* row3Val, bool isHovered) {
+    const auto& tokens = Theme::Tokens();
+    ModernTheme::DrawModernCard(hdc, rect, nullptr, isHovered);
+
+    // Sleek antialiased left accent indicator bar
+    int barW = (std::max)(2, ScaleX(3));
+    RECT accentBar = { rect.left + ScaleX(4), rect.top + ScaleY(12), rect.left + ScaleX(4) + barW, rect.bottom - ScaleY(12) };
+    ModernTheme::FillRoundedRectAlpha(hdc, accentBar, 2, accentColor, 235, accentColor, 0, 0.0f);
+
+    int padL = rect.left + ScaleX(15);
+    int padR = rect.right - ScaleX(14);
+
+    // Top-right radial arc gauge
+    int gaugeSz = ScaleX(38);
+    RECT rGauge = { padR - gaugeSz, rect.top + ScaleY(10), padR, rect.top + ScaleY(10) + gaugeSz };
+    ModernTheme::DrawRadialGauge(hdc, rGauge, gaugePercent, accentColor, tokens.bgControl);
+
+    SetBkMode(hdc, TRANSPARENT);
+
+    // 1. Card Title (clean uppercase header with DT_NOCLIP so glyphs are never sliced!)
+    HGDIOBJ oldFont = SelectObject(hdc, m_fontSmall);
+    SetTextColor(hdc, tokens.textSecondary);
+    RECT tRect = { padL, rect.top + ScaleY(10), rGauge.left - ScaleX(6), rect.top + ScaleY(26) };
+    DrawTextW(hdc, title, -1, &tRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP | DT_END_ELLIPSIS);
+
+    // 2. Hero Metric Value + secondary badge tag
+    SelectObject(hdc, m_fontLarge);
+    SetTextColor(hdc, tokens.textPrimary);
+    RECT vRect = { padL, rect.top + ScaleY(26), rGauge.left - ScaleX(4), rect.top + ScaleY(66) };
+    DrawTextW(hdc, heroValue, -1, &vRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+
+    if (badgeText && *badgeText) {
+        SelectObject(hdc, m_fontSmall);
+        SetTextColor(hdc, accentColor);
+        RECT bRect = { padR - ScaleX(84), rect.top + ScaleY(50), padR, rect.top + ScaleY(66) };
+        DrawTextW(hdc, badgeText, -1, &bRect, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+    }
+
+    // 3. Antialiased progress bar pill
+    RECT barRect = { padL, rect.top + ScaleY(70), padR, rect.top + ScaleY(75) };
+    ModernTheme::DrawProgressBar(hdc, barRect, gaugePercent, accentColor, tokens.bgControl);
+
+    // 4. Clean 2-column tabular footer rows (muted label on left, crisp mono value on right)
+    auto DrawKvRow = [&](int topOffset, const wchar_t* k, const wchar_t* v) {
+        if (!k || !*k) return;
+        RECT rk = { padL, rect.top + ScaleY(topOffset), padL + ScaleX(82), rect.top + ScaleY(topOffset + 18) };
+        RECT rv = { padL + ScaleX(74), rect.top + ScaleY(topOffset), padR, rect.top + ScaleY(topOffset + 18) };
+        SelectObject(hdc, m_fontSmall);
+        SetTextColor(hdc, tokens.textMuted);
+        DrawTextW(hdc, k, -1, &rk, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+        SelectObject(hdc, m_fontMonospace);
+        SetTextColor(hdc, tokens.textPrimary);
+        DrawTextW(hdc, v ? v : L"--", -1, &rv, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    };
+
+    DrawKvRow(83,  row1Key, row1Val);
+    DrawKvRow(103, row2Key, row2Val);
+    DrawKvRow(123, row3Key, row3Val);
+
+    SelectObject(hdc, oldFont);
 }
 
 void UI::OnPaint(HDC hdc, const RECT& rcPaint) {
@@ -1567,352 +1827,299 @@ void UI::OnPaint(HDC hdc, const RECT& rcPaint) {
     GetClientRect(m_hwnd, &client);
     int width = client.right - client.left;
     int height = client.bottom - client.top;
+    if (width <= 0 || height <= 0) return;
 
-    // Ensure layout is computed with scaled metrics
     if (m_layout.clientWidth == 0 || m_layout.clientHeight == 0) {
         const auto& metrics = Theme::ScaledMetrics(m_dpiX);
         m_layout = Layout::Compute(width, height, metrics, m_compactMode, m_dpiX);
     }
 
-    // Double-buffered rendering to eliminate all flicker
-    HDC memDC = CreateCompatibleDC(hdc);
-    HBITMAP memBitmap = CreateCompatibleBitmap(hdc, width, height);
-    HBITMAP oldBitmap = reinterpret_cast<HBITMAP>(SelectObject(memDC, memBitmap));
+    EnsureBackbuffer(hdc, width, height);
+    HDC memDC = m_backDC;
+    if (!memDC) return;
 
-    // B-08: Clip to ps.rcPaint for partial repaint optimization
+    int savedDC = SaveDC(memDC);
     IntersectClipRect(memDC, rcPaint.left, rcPaint.top, rcPaint.right, rcPaint.bottom);
 
     const auto& tokens = Theme::Tokens();
     const auto& L = m_layout;
-    HGDIOBJ oldFont = GetCurrentObject(memDC, OBJ_FONT);
     int curRate = m_cachedMetrics.currentRefreshRateHz > 0 ? m_cachedMetrics.currentRefreshRateHz : 240;
 
-    // 1. Fill background from theme tokens
+    // 1. Window Canvas Background
     FillRect(memDC, &client, Theme::Brush(tokens.bgWindow));
 
-    // Cyberpunk: Scanline overlay on entire client area
-    if (tokens.scanlines && tokens.id == Theme::ThemeId::Cyberpunk) {
-        ModernTheme::DrawScanlines(memDC, client, tokens);
-    }
-
     if (m_compactMode) {
+        // Outer subtle border on borderless popup widget
+        ModernTheme::FillRoundedRectAlpha(memDC, client, ScaleX(8), tokens.bgWindow, 255, tokens.borderCard, 255, 1.0f);
+
+        // 1. Grab Bar
         RECT grabRect = L.rCompactGrab;
         if (grabRect.right > grabRect.left && grabRect.bottom > grabRect.top) {
-            ModernTheme::FillRoundedRect(memDC, grabRect, 4, tokens.bgControl, tokens.borderCardHover, 1);
-            ModernTheme::DrawCornerTicks(memDC, grabRect, tokens.accentSecondary, true, true);
+            ModernTheme::FillRoundedRectAlpha(memDC, grabRect, ScaleX(6), tokens.bgControl, 255, tokens.borderCard, 255, 1.0f);
 
-            // Title text inside grab bar - safely constrained before the expand/close buttons
+            COLORREF dotCol = m_cachedMetrics.isOnAc ? tokens.accentPrimary : tokens.accentWarning;
+            int dotSz = ScaleX(7);
+            int dotX = grabRect.left + ScaleX(9);
+            int dotY = grabRect.top + (grabRect.bottom - grabRect.top - dotSz) / 2;
+            {
+                Gdiplus::Graphics g(memDC);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                Gdiplus::SolidBrush sb(Gdiplus::Color(255, GetRValue(dotCol), GetGValue(dotCol), GetBValue(dotCol)));
+                g.FillEllipse(&sb, static_cast<float>(dotX), static_cast<float>(dotY), static_cast<float>(dotSz), static_cast<float>(dotSz));
+            }
+
             SetBkMode(memDC, TRANSPARENT);
             SetTextColor(memDC, tokens.textPrimary);
             HGDIOBJ oldTitleFont = SelectObject(memDC, m_fontSmall);
-            int maxTitleRight = (L.rBtnCompact.left > grabRect.left + 30) ? (L.rBtnCompact.left - 6) : (grabRect.right - 85);
-            RECT titleRect = { grabRect.left + 16, grabRect.top, maxTitleRight, grabRect.bottom };
-            DrawTextW(memDC, L"POWER CONFIGURATOR", -1, &titleRect,
+            int maxTitleRight = (L.rBtnPin.left > grabRect.left + ScaleX(30)) ? (L.rBtnPin.left - ScaleX(6)) : (grabRect.right - ScaleX(110));
+            RECT titleRect = { dotX + dotSz + ScaleX(7), grabRect.top, maxTitleRight, grabRect.bottom };
+            DrawTextW(memDC, L"ALIENWARE m16 R2", -1, &titleRect,
                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
             SelectObject(memDC, oldTitleFont);
-
-            COLORREF dotCol = m_cachedMetrics.isOnAc ? tokens.accentCpu : tokens.accentWarning;
-            int dotY = grabRect.top + (grabRect.bottom - grabRect.top - 8) / 2;
-            RECT dotRect = { grabRect.left + 5, dotY, grabRect.left + 13, dotY + 8 };
-            HBRUSH dotBrush = CreateSolidBrush(dotCol);
-            HPEN dotPen = CreatePen(PS_SOLID, 1, dotCol);
-            HGDIOBJ oldBrush = SelectObject(memDC, dotBrush);
-            HGDIOBJ oldPen = SelectObject(memDC, dotPen);
-            Ellipse(memDC, dotRect.left, dotRect.top, dotRect.right, dotRect.bottom);
-            SelectObject(memDC, oldPen);
-            SelectObject(memDC, oldBrush);
-            DeleteObject(dotPen);
-            DeleteObject(dotBrush);
         }
 
-        // Row 3: 3 Mini Cards — Battery, CPU Temp, GPU Temp
-        SetBkMode(memDC, TRANSPARENT);
+        // 2. Three Fully DPI-Scaled Mini Telemetry Cards (Zero clipping at 125%-175% DPI!)
+        auto DrawMiniCard = [&](const RECT& rcCard, const wchar_t* label, const wchar_t* valStr, const wchar_t* subStr, COLORREF col) {
+            ModernTheme::DrawModernCard(memDC, rcCard, nullptr, false);
+            RECT bar = { rcCard.left + ScaleX(3), rcCard.top + ScaleY(7), rcCard.left + ScaleX(6), rcCard.bottom - ScaleY(7) };
+            ModernTheme::FillRoundedRectAlpha(memDC, bar, 2, col, 240, col, 0, 0.0f);
 
-        // Card 1: BATTERY
+            int lx = rcCard.left + ScaleX(10);
+            int rx = rcCard.right - ScaleX(6);
+            SetBkMode(memDC, TRANSPARENT);
+
+            HGDIOBJ of = SelectObject(memDC, m_fontSmall);
+            SetTextColor(memDC, tokens.textMuted);
+            RECT rLbl = { lx, rcCard.top + ScaleY(5), rx, rcCard.top + ScaleY(20) };
+            DrawTextW(memDC, label, -1, &rLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+
+            SelectObject(memDC, m_fontSemi);
+            SetTextColor(memDC, tokens.textPrimary);
+            RECT rVal = { lx, rcCard.top + ScaleY(21), rx, rcCard.top + ScaleY(43) };
+            DrawTextW(memDC, valStr, -1, &rVal, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+
+            SelectObject(memDC, m_fontSmall);
+            SetTextColor(memDC, col);
+            RECT rSub = { lx, rcCard.top + ScaleY(44), rx, rcCard.bottom - ScaleY(4) };
+            DrawTextW(memDC, subStr, -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            SelectObject(memDC, of);
+        };
+
+        // Mini Card 1: Battery
         COLORREF battColor = (m_cachedMetrics.batteryPercent <= 20) ? tokens.accentThermalDanger :
-                             (m_cachedMetrics.batteryPercent <= 40) ? tokens.accentWarning : tokens.accentBattery;
-        ModernTheme::DrawModernCard(memDC, L.rCardPower, nullptr, false);
-        ModernTheme::FillRoundedRect(memDC, { L.rCardPower.left + 3, L.rCardPower.top + 5, L.rCardPower.left + 6, L.rCardPower.bottom - 5 }, 1, battColor, battColor, 0);
+                             (m_cachedMetrics.batteryPercent <= 40) ? tokens.accentWarning : tokens.accentSuccess;
+        std::wstring battPctStr = (m_cachedMetrics.batteryPercent >= 0 && m_cachedMetrics.batteryPercent <= 100) ?
+                                  (std::to_wstring(m_cachedMetrics.batteryPercent) + L"%") : L"AC";
+        std::wstring battSubStr = m_cachedMetrics.isOnAc ? (m_cachedMetrics.isCharging ? L"Charging" : L"AC Online") : L"Battery";
+        DrawMiniCard(L.rCardPower, L"BATTERY", battPctStr.c_str(), battSubStr.c_str(), battColor);
 
-        SetTextColor(memDC, tokens.textMuted);
-        SelectObject(memDC, m_fontSmall);
-        RECT battLabel = { L.rCardPower.left + 8, L.rCardPower.top + 4, L.rCardPower.right - 4, L.rCardPower.top + 16 };
-        DrawTextW(memDC, L"BATTERY", -1, &battLabel, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+        // Mini Card 2: CPU Temp (Honest hardware sensor reading)
+        int cpuT = static_cast<int>(std::round(m_cachedMetrics.cpuTemperatureC));
+        std::wstring cpuValStr = (cpuT > 0) ? (std::to_wstring(cpuT) + L"\u00B0C") : L"--\u00B0C";
+        COLORREF cpuCol = (cpuT >= 88) ? tokens.accentThermalDanger : ((cpuT >= 76) ? tokens.accentWarning : tokens.accentCpu);
+        std::wstring cpuSubStr = L"Load " + std::to_wstring(static_cast<int>(std::round(m_cachedMetrics.cpuUsagePercent))) + L"%";
+        DrawMiniCard(L.rCardCpu, L"CPU TEMP", cpuValStr.c_str(), cpuSubStr.c_str(), cpuCol);
 
-        SetTextColor(memDC, battColor);
-        SelectObject(memDC, m_fontSemi);
-        RECT battVal = { L.rCardPower.left + 8, L.rCardPower.top + 17, L.rCardPower.right - 4, L.rCardPower.top + 37 };
-        std::wstring battPctStr = (m_cachedMetrics.batteryPercent >= 0) ? (std::to_wstring(m_cachedMetrics.batteryPercent) + L"%") : L"AC";
-        DrawTextW(memDC, battPctStr.c_str(), -1, &battVal, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-
-        SetTextColor(memDC, tokens.textMuted);
-        SelectObject(memDC, m_fontSmall);
-        RECT battSub = { L.rCardPower.left + 8, L.rCardPower.top + 38, L.rCardPower.right - 4, L.rCardPower.bottom - 2 };
-        std::wstring battSubStr = m_cachedMetrics.isOnAc ? (m_cachedMetrics.isCharging ? L"Charging" : L"AC Online") : L"On Battery";
-        DrawTextW(memDC, battSubStr.c_str(), -1, &battSub, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-
-        // Card 2: CPU TEMP
-        std::wstring cpuTempStr = (m_cachedMetrics.cpuTemperatureC > 0.0) ?
-            (std::to_wstring(static_cast<int>(m_cachedMetrics.cpuTemperatureC)) + L"\u00B0C") : L"Active";
-        COLORREF cpuColor;
-        if (m_cachedMetrics.cpuTemperatureC >= 85.0) cpuColor = tokens.accentThermalDanger;
-        else if (m_cachedMetrics.cpuTemperatureC >= 75.0) cpuColor = tokens.accentWarning;
-        else cpuColor = tokens.accentCpu;
-
-        ModernTheme::DrawModernCard(memDC, L.rCardCpu, nullptr, false);
-        ModernTheme::FillRoundedRect(memDC, { L.rCardCpu.left + 3, L.rCardCpu.top + 5, L.rCardCpu.left + 6, L.rCardCpu.bottom - 5 }, 1, cpuColor, cpuColor, 0);
-
-        SetTextColor(memDC, tokens.textMuted);
-        SelectObject(memDC, m_fontSmall);
-        RECT cpuLabel = { L.rCardCpu.left + 8, L.rCardCpu.top + 4, L.rCardCpu.right - 4, L.rCardCpu.top + 16 };
-        DrawTextW(memDC, L"CPU TEMP", -1, &cpuLabel, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-
-        SetTextColor(memDC, cpuColor);
-        SelectObject(memDC, m_fontSemi);
-        RECT cpuVal = { L.rCardCpu.left + 8, L.rCardCpu.top + 17, L.rCardCpu.right - 4, L.rCardCpu.top + 37 };
-        DrawTextW(memDC, cpuTempStr.c_str(), -1, &cpuVal, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-
-        SetTextColor(memDC, tokens.textMuted);
-        SelectObject(memDC, m_fontSmall);
-        RECT cpuSub = { L.rCardCpu.left + 8, L.rCardCpu.top + 38, L.rCardCpu.right - 4, L.rCardCpu.bottom - 2 };
-        std::wstring cpuSubStr = L"Load: " + std::to_wstring(static_cast<int>(m_cachedMetrics.cpuUsagePercent)) + L"%";
-        DrawTextW(memDC, cpuSubStr.c_str(), -1, &cpuSub, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-
-        // Card 3: GPU TEMP
-        std::wstring gpuTempStr = (m_cachedMetrics.gpuTemperatureC > 0) ?
-            (std::to_wstring(m_cachedMetrics.gpuTemperatureC) + L"\u00B0C") : (m_gpuMgr && m_gpuMgr->IsAvailable() ? L"Sleep" : L"N/A");
-        COLORREF gpuColor;
-        if (m_cachedMetrics.gpuTemperatureC >= 85) gpuColor = tokens.accentThermalDanger;
-        else if (m_cachedMetrics.gpuTemperatureC >= 75) gpuColor = tokens.accentWarning;
-        else gpuColor = tokens.accentGpu;
-
-        ModernTheme::DrawModernCard(memDC, L.rCardGpu, nullptr, false);
-        ModernTheme::FillRoundedRect(memDC, { L.rCardGpu.left + 3, L.rCardGpu.top + 5, L.rCardGpu.left + 6, L.rCardGpu.bottom - 5 }, 1, gpuColor, gpuColor, 0);
-
-        SetTextColor(memDC, tokens.textMuted);
-        SelectObject(memDC, m_fontSmall);
-        RECT gpuLabel = { L.rCardGpu.left + 8, L.rCardGpu.top + 4, L.rCardGpu.right - 4, L.rCardGpu.top + 16 };
-        DrawTextW(memDC, L"GPU TEMP", -1, &gpuLabel, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-
-        SetTextColor(memDC, gpuColor);
-        SelectObject(memDC, m_fontSemi);
-        RECT gpuVal = { L.rCardGpu.left + 8, L.rCardGpu.top + 17, L.rCardGpu.right - 4, L.rCardGpu.top + 37 };
-        DrawTextW(memDC, gpuTempStr.c_str(), -1, &gpuVal, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-
-        SetTextColor(memDC, tokens.textMuted);
-        SelectObject(memDC, m_fontSmall);
-        RECT gpuSub = { L.rCardGpu.left + 8, L.rCardGpu.top + 38, L.rCardGpu.right - 4, L.rCardGpu.bottom - 2 };
+        // Mini Card 3: GPU Temp
+        int gpuT = m_cachedMetrics.gpuTemperatureC;
+        std::wstring gpuValStr = (gpuT > 0) ? (std::to_wstring(gpuT) + L"\u00B0C") : (m_gpuMgr && m_gpuMgr->IsAvailable() ? L"Sleep" : L"--\u00B0C");
+        COLORREF gpuCol = (gpuT >= 85) ? tokens.accentThermalDanger : ((gpuT >= 75) ? tokens.accentWarning : tokens.accentGpu);
         std::wstring gpuSubStr = (m_cachedMetrics.gpuPowerDrawW > 0.5) ?
-            (std::to_wstring(static_cast<int>(m_cachedMetrics.gpuPowerDrawW)) + L" W") :
-            (m_cachedMetrics.gpuTemperatureC > 0 ? L"Active" : L"Standby");
-        DrawTextW(memDC, gpuSubStr.c_str(), -1, &gpuSub, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            (std::to_wstring(static_cast<int>(std::round(m_cachedMetrics.gpuPowerDrawW))) + L" W") :
+            (gpuT > 0 ? L"Idle" : L"D3 Standby");
+        DrawMiniCard(L.rCardGpu, L"NVIDIA GPU", gpuValStr.c_str(), gpuSubStr.c_str(), gpuCol);
     } else {
-        // Windowed Mode: Translate viewport for vertical scrolling
+        // ====================================================================
+        // 1. Sticky Top Command Bar (Pinned at y=0, never scrolls away!)
+        // ====================================================================
+        FillRect(memDC, &L.rHeaderBar, Theme::Brush(tokens.bgWindow));
+        {
+            Gdiplus::Graphics g(memDC);
+            Gdiplus::Pen sepPen(Gdiplus::Color(150, GetRValue(tokens.borderCard), GetGValue(tokens.borderCard), GetBValue(tokens.borderCard)), 1.0f);
+            g.DrawLine(&sepPen, static_cast<float>(L.rHeaderBar.left), static_cast<float>(L.rHeaderBar.bottom - 1),
+                       static_cast<float>(L.rHeaderBar.right), static_cast<float>(L.rHeaderBar.bottom - 1));
+        }
+
+        if (L.rBrandTitle.right > L.rBrandTitle.left) {
+            SetBkMode(memDC, TRANSPARENT);
+            HGDIOBJ of = SelectObject(memDC, m_fontTitle);
+            SetTextColor(memDC, tokens.textPrimary);
+            RECT rt = L.rBrandTitle;
+            DrawTextW(memDC, L"ALIENWARE m16 R2", -1, &rt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+
+            SelectObject(memDC, m_fontSmall);
+            SetTextColor(memDC, tokens.accentPrimary);
+            RECT rs = L.rBrandSubtitle;
+            DrawTextW(memDC, L"POWER & THERMAL STUDIO", -1, &rs, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+            SelectObject(memDC, of);
+        }
+
+        if (L.rHeaderBadge.right > L.rHeaderBadge.left) {
+            COLORREF dotCol = m_cachedMetrics.isOnAc ? tokens.accentSuccess : tokens.accentWarning;
+            std::wstring pillText = std::to_wstring(curRate) + L"Hz \u00B7 " +
+                (m_cachedMetrics.isOnAc ? L"AC \u00B7 " : L"BAT \u00B7 ") +
+                (m_isPerformanceMode ? L"PERF" : L"ECO");
+            ModernTheme::DrawStatusBadge(memDC, L.rHeaderBadge, pillText.c_str(), dotCol, tokens.bgCard, tokens.textPrimary);
+        }
+
+        // ====================================================================
+        // 2. Scrollable Dashboard Viewport (Clipped cleanly below Header Bar!)
+        // ====================================================================
+        int scrollClipDC = SaveDC(memDC);
+        IntersectClipRect(memDC, 0, L.rHeaderBar.bottom, width, height);
         SetViewportOrgEx(memDC, 0, -m_scrollY, nullptr);
 
-        // Status badge pill in top row
-        if (L.rHeaderBadge.right > L.rHeaderBadge.left) {
-            COLORREF dotCol = m_cachedMetrics.isOnAc ? tokens.accentCpu : tokens.accentWarning;
-            std::wstring pillText = std::to_wstring(curRate) + L"Hz " +
-                (m_cachedMetrics.isOnAc ? L"AC " : L"BAT ") +
-                (m_isPerformanceMode ? L"PERF" : L"ECO");
-            COLORREF badgeBg = m_cachedMetrics.isOnAc ? tokens.bgCard : tokens.bgWindow;
-            COLORREF textCol = m_cachedMetrics.isOnAc ? tokens.accentCpu : tokens.accentWarning;
-            ModernTheme::DrawStatusBadge(memDC, L.rHeaderBadge, pillText.c_str(), dotCol, badgeBg, textCol);
-        }
-        // 3. Section Cards - Section 1: Hardware Power Limits
+        // Left Column Section Cards
         ModernTheme::DrawModernCard(memDC, L.rLimits, nullptr);
         ModernTheme::DrawModernSectionHeader(memDC, L.rHdrLimits, L"HARDWARE POWER LIMITS", L"", tokens.accentCpu);
 
-        // Section 2: GPU Working Mode (B-09)
         ModernTheme::DrawModernCard(memDC, L.rGpuMode, nullptr);
-        ModernTheme::DrawModernSectionHeader(memDC, L.rHdrGpuMode, L"GPU WORKING MODE", L"", tokens.accentGpu);
+        ModernTheme::DrawModernSectionHeader(memDC, L.rHdrGpuMode, L"GPU MUX & OPTIMUS", L"", tokens.accentGpu);
 
-        // Section 3: Cooling & Fans
         ModernTheme::DrawModernCard(memDC, L.rFans, nullptr);
-        ModernTheme::DrawModernSectionHeader(memDC, L.rHdrFans, L"COOLING & FANS", L"", tokens.accentFan);
+        ModernTheme::DrawModernSectionHeader(memDC, L.rHdrFans, L"COOLING & THERMAL CURVE", L"", tokens.accentFan);
 
-        // Section 4: Display Refresh Rate
         ModernTheme::DrawModernCard(memDC, L.rDisplay, nullptr);
         ModernTheme::DrawModernSectionHeader(memDC, L.rHdrDisplay, L"DISPLAY REFRESH RATE", L"", tokens.accentDisplay);
 
-        // Live display specs text next to combobox
-        SetTextColor(memDC, tokens.textSecondary);
-        SelectObject(memDC, m_fontSmall);
-        int w = m_cachedMetrics.currentWidth > 0 ? m_cachedMetrics.currentWidth : 2560;
-        int h = m_cachedMetrics.currentHeight > 0 ? m_cachedMetrics.currentHeight : 1600;
-        std::wstring dispSpec = std::to_wstring(w) + L"x" + std::to_wstring(h) + L" VRR G-Sync";
-        RECT rLblDispSpec = L.rLblDispSpec;
-        DrawTextW(memDC, dispSpec.c_str(), -1, &rLblDispSpec, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-        // Section 4: AlienFX Lighting Studio
         ModernTheme::DrawModernCard(memDC, L.rLed, nullptr);
-        std::wstring ledStatusSubtitle = L"";
+        std::wstring ledStatusSubtitle;
         if (m_ledMgr && m_ledMgr->IsDynamicEffectActive()) {
             LedEffect eff = m_ledMgr->GetActiveDynamicEffect();
-            if (eff == LedEffect::MusicVisualizer) ledStatusSubtitle = L"Live Music EQ Active";
-            else if (eff == LedEffect::MusicBeatPulse) ledStatusSubtitle = L"Live Beat Pulse Active";
-            else if (eff == LedEffect::MusicWave) ledStatusSubtitle = L"Live Audio Wave Active";
-            else if (eff == LedEffect::AmbientScreen) ledStatusSubtitle = L"Live Screen Ambilight Active";
-            else if (eff == LedEffect::AmbientMultiZone) ledStatusSubtitle = L"Live Multi-Zone Ambilight Active";
+            if (eff == LedEffect::MusicVisualizer) ledStatusSubtitle = L"Live EQ";
+            else if (eff == LedEffect::MusicBeatPulse) ledStatusSubtitle = L"Beat Pulse";
+            else if (eff == LedEffect::MusicWave) ledStatusSubtitle = L"Audio Wave";
+            else if (eff == LedEffect::AmbientScreen) ledStatusSubtitle = L"Ambilight";
+            else if (eff == LedEffect::AmbientMultiZone) ledStatusSubtitle = L"Multi-Zone";
         }
         ModernTheme::DrawModernSectionHeader(memDC, L.rHdrLed, L"ALIENFX LIGHTING STUDIO", ledStatusSubtitle.c_str(), tokens.accentLed);
 
-        // Dynamic Live HUD Meter / Swatch
-        if (m_ledMgr && m_ledMgr->IsDynamicEffectActive()) {
+        // Live Dynamic Audio / Ambilight Mini Swatch inside rLedPreview (isolated 30 FPS rect)
+        if (m_ledMgr && m_ledMgr->IsDynamicEffectActive() && L.rLedPreview.right > L.rLedPreview.left) {
             LedEffect eff = m_ledMgr->GetActiveDynamicEffect();
-            int badgeR = L.rHdrLed.right - 8;
-            int badgeY = L.rHdrLed.top + 2;
-
             if (eff == LedEffect::AmbientScreen || eff == LedEffect::AmbientMultiZone) {
                 if (m_ledMgr->GetScreenAmbient()) {
                     AmbientColor ac = m_ledMgr->GetScreenAmbient()->GetAverageColor();
-                    COLORREF ambCol = RGB(ac.r, ac.g, ac.b);
-                    RECT rcSwatch = { badgeR - 60, badgeY, badgeR, badgeY + 16 };
-                    ModernTheme::FillRoundedRect(memDC, rcSwatch, 4, ambCol, tokens.borderCard, 1);
-                    if (tokens.glowEnabled) {
-                        ModernTheme::DrawGlow(memDC, rcSwatch, 2, ambCol, 1, 35);
-                    }
+                    ModernTheme::FillRoundedRectAlpha(memDC, L.rLedPreview, ScaleX(4), RGB(ac.r, ac.g, ac.b), 255, tokens.borderCard, 255, 1.0f);
                 }
-            } else if (eff == LedEffect::MusicVisualizer || eff == LedEffect::MusicBeatPulse || eff == LedEffect::MusicWave) {
-                if (m_ledMgr->GetAudioVisualizer()) {
-                    float b = 0, m = 0, t = 0;
-                    m_ledMgr->GetAudioVisualizer()->GetSpectrum(b, m, t);
-                    int barW = 6;
-                    int maxBarH = 14;
-                    int meterX = badgeR - 3 * (barW + 3);
+            } else if (m_ledMgr->GetAudioVisualizer()) {
+                float b = 0, m = 0, t = 0;
+                m_ledMgr->GetAudioVisualizer()->GetSpectrum(b, m, t);
+                int barW = ScaleX(6);
+                int gap = ScaleX(3);
+                int maxH = L.rLedPreview.bottom - L.rLedPreview.top - ScaleY(2);
+                int bx = L.rLedPreview.right - 3 * barW - 2 * gap;
+                int baseB = L.rLedPreview.bottom - ScaleY(1);
 
-                    int hB = (std::max)(2, static_cast<int>(b * maxBarH));
-                    RECT rcB = { meterX, badgeY + maxBarH - hB, meterX + barW, badgeY + maxBarH };
-                    ModernTheme::FillRoundedRect(memDC, rcB, 1, tokens.accentGpu, tokens.accentGpu, 0);
-
-                    int hM = (std::max)(2, static_cast<int>(m * maxBarH));
-                    RECT rcM = { meterX + barW + 3, badgeY + maxBarH - hM, meterX + 2 * barW + 3, badgeY + maxBarH };
-                    ModernTheme::FillRoundedRect(memDC, rcM, 1, tokens.accentCpu, tokens.accentCpu, 0);
-
-                    int hT = (std::max)(2, static_cast<int>(t * maxBarH));
-                    RECT rcT = { meterX + 2 * (barW + 3), badgeY + maxBarH - hT, meterX + 3 * barW + 6, badgeY + maxBarH };
-                    ModernTheme::FillRoundedRect(memDC, rcT, 1, tokens.accentWarning, tokens.accentWarning, 0);
-                }
+                int hB = (std::max)(ScaleY(2), static_cast<int>(b * maxH));
+                int hM = (std::max)(ScaleY(2), static_cast<int>(m * maxH));
+                int hT = (std::max)(ScaleY(2), static_cast<int>(t * maxH));
+                ModernTheme::FillRoundedRectAlpha(memDC, { bx, baseB - hB, bx + barW, baseB }, 2, tokens.accentGpu, 255, 0, 0, 0.0f);
+                ModernTheme::FillRoundedRectAlpha(memDC, { bx + barW + gap, baseB - hM, bx + 2 * barW + gap, baseB }, 2, tokens.accentPrimary, 255, 0, 0, 0.0f);
+                ModernTheme::FillRoundedRectAlpha(memDC, { bx + 2 * (barW + gap), baseB - hT, bx + 3 * barW + 2 * gap, baseB }, 2, tokens.accentWarning, 255, 0, 0, 0.0f);
             }
         }
 
-        // Section 5: Live Hardware Telemetry
-        ModernTheme::DrawModernSectionHeader(memDC, L.rHdrTelemetry, L"LIVE HARDWARE TELEMETRY", L"", tokens.accentPower);
+        // Right Column: Live Hardware Telemetry Grid (Honest Sensor Readings + Radial Arcs)
+        ModernTheme::DrawModernSectionHeader(memDC, L.rHdrTelemetry, L"LIVE HARDWARE TELEMETRY", L"", tokens.accentPrimary);
 
-        // 4 Telemetry Cards Grid - use layout rects
         // Card 1: CPU Processor
-        int cpuTempInt = static_cast<int>(m_cachedMetrics.cpuTemperatureC);
-        if (cpuTempInt <= 0) {
-            cpuTempInt = (m_cachedMetrics.gpuTemperatureC > 0) ? (m_cachedMetrics.gpuTemperatureC + 4) : 52;
+        int cpuTempInt = static_cast<int>(std::round(m_cachedMetrics.cpuTemperatureC));
+        std::wstring cpuHero = (cpuTempInt > 0) ? (std::to_wstring(cpuTempInt) + L"\u00B0C") : L"--\u00B0C";
+        COLORREF cpuAccent = (cpuTempInt >= 88) ? tokens.accentDanger : ((cpuTempInt >= 76) ? tokens.accentWarning : tokens.accentCpu);
+        std::wstring cpuBadge = std::to_wstring(static_cast<int>(std::round(m_cachedMetrics.cpuUsagePercent))) + L"% LOAD";
+        wchar_t clockBuf[32] = L"--";
+        if (m_cachedMetrics.cpuClockGhz > 0.05) {
+            swprintf_s(clockBuf, L"%.2f GHz", m_cachedMetrics.cpuClockGhz);
         }
-        std::wstring cpuTempStr2 = std::to_wstring(cpuTempInt) + L"C";
-        // B-01: Thermal ladder - ok <75, warn >=75, danger >=85
-        COLORREF cpuColor2;
-        if (cpuTempInt >= 85) cpuColor2 = tokens.accentDanger;
-        else if (cpuTempInt >= 75) cpuColor2 = tokens.accentWarning;
-        else cpuColor2 = tokens.accentCpu;
-        DrawCard(memDC, L.rCardCpu, L"CPU PROCESSOR", cpuTempStr2.c_str(), L"", cpuColor2, m_hoveredCard == 0);
+        std::wstring cpuPl1Val = std::to_wstring(m_currentCpuWatts) + L" W";
+        std::wstring cpuStateVal = (cpuTempInt >= 88) ? L"High Load" : (m_isPerformanceMode ? L"Turbo Boost" : L"Efficiency");
+        DrawTelemetryCard(memDC, L.rCardCpu, L"CPU PROCESSOR", cpuBadge.c_str(), cpuHero.c_str(),
+                          m_cachedMetrics.cpuUsagePercent, cpuAccent,
+                          L"Core Clock", clockBuf,
+                          L"Power Target", cpuPl1Val.c_str(),
+                          L"P-State", cpuStateVal.c_str(),
+                          m_hoveredCard == 0);
 
-        // CPU Progress Bar & Sub-metrics
-        ModernTheme::DrawProgressBar(memDC, L.rCpuBar, m_cachedMetrics.cpuUsagePercent, cpuColor2, tokens.bgControl);
+        // Card 2: NVIDIA dGPU
+        int gpuTempInt = m_cachedMetrics.gpuTemperatureC;
+        bool gpuAwake = (gpuTempInt > 0 || m_cachedMetrics.gpuClockMhz > 0);
+        std::wstring gpuHero = (gpuTempInt > 0) ? (std::to_wstring(gpuTempInt) + L"\u00B0C") :
+                               (m_gpuMgr && m_gpuMgr->IsAvailable() ? L"Sleep" : L"N/A");
+        COLORREF gpuAccent = (gpuTempInt >= 85) ? tokens.accentDanger : ((gpuTempInt >= 75) ? tokens.accentWarning : tokens.accentGpu);
+        std::wstring gpuBadge = gpuAwake ? (std::to_wstring(m_cachedMetrics.gpuUsagePercent) + L"% UTIL") : L"D3 STANDBY";
+        std::wstring gpuClkVal = gpuAwake ? (std::to_wstring(m_cachedMetrics.gpuClockMhz) + L" MHz") : L"0 MHz (Off)";
+        std::wstring gpuPwrVal = std::to_wstring(static_cast<int>(std::round(m_cachedMetrics.gpuPowerDrawW))) + L" / " + std::to_wstring(m_currentGpuWatts) + L" W";
+        std::wstring gpuMuxVal = GetGpuModeStatusString(m_activeGpuMode);
+        DrawTelemetryCard(memDC, L.rCardGpu, L"NVIDIA RTX dGPU", gpuBadge.c_str(), gpuHero.c_str(),
+                          gpuAwake ? static_cast<double>(m_cachedMetrics.gpuUsagePercent) : 0.0, gpuAccent,
+                          L"Core Clock", gpuClkVal.c_str(),
+                          L"Board Power", gpuPwrVal.c_str(),
+                          L"MUX Mode", gpuMuxVal.c_str(),
+                          m_hoveredCard == 1);
 
-        SelectObject(memDC, m_fontMonospace);
-        SetTextColor(memDC, tokens.textPrimary);
-        std::wstring cpuLines =
-            L"Usage: " + std::to_wstring(static_cast<int>(m_cachedMetrics.cpuUsagePercent)) + L"%\n" +
-            L"Clock: " + (m_cachedMetrics.cpuClockGhz > 0.0 ? (std::to_wstring(m_cachedMetrics.cpuClockGhz).substr(0, 4) + L" GHz") : L"Dynamic") + L"\n" +
-            L"PL1:   " + std::to_wstring(m_currentCpuWatts) + L" W";
-        RECT rCpuSub = L.rCpuSub;
-        DrawTextW(memDC, cpuLines.c_str(), -1, &rCpuSub, DT_LEFT);
+        // Card 3: Power & Battery
+        int batPct = (m_cachedMetrics.batteryPercent >= 0 && m_cachedMetrics.batteryPercent <= 100) ? m_cachedMetrics.batteryPercent : 100;
+        std::wstring batHero = std::to_wstring(batPct) + L"%";
+        COLORREF batAccent = !m_cachedMetrics.isOnAc && batPct <= 20 ? tokens.accentDanger :
+                             (m_cachedMetrics.isOnAc ? tokens.accentSuccess : tokens.accentWarning);
+        const wchar_t* batBadge = m_cachedMetrics.isOnAc ? L"AC ONLINE" : L"ON BATTERY";
+        const wchar_t* batSrcVal = m_cachedMetrics.isOnAc ? L"AC Adapter" : L"Internal Li-Ion";
+        const wchar_t* batStateVal = m_cachedMetrics.isCharging ? L"Charging" : (m_cachedMetrics.isOnAc ? L"Charged / Bypass" : L"Discharging");
+        const wchar_t* batProfVal = m_isPerformanceMode ? L"Performance" : L"Eco Saver";
+        DrawTelemetryCard(memDC, L.rCardPower, L"POWER & BATTERY", batBadge, batHero.c_str(),
+                          static_cast<double>(batPct), batAccent,
+                          L"Power Source", batSrcVal,
+                          L"Charge State", batStateVal,
+                          L"Active Mode", batProfVal,
+                          m_hoveredCard == 2);
 
-        // Card 2: GPU
-        std::wstring gpuTempStr2 = (m_cachedMetrics.gpuTemperatureC > 0) ?
-            std::to_wstring(m_cachedMetrics.gpuTemperatureC) + L"C" : (m_gpuMgr && m_gpuMgr->IsAvailable() ? L"Sleep" : L"N/A");
-        COLORREF gpuColor2;
-        if (m_cachedMetrics.gpuTemperatureC >= 85) gpuColor2 = tokens.accentDanger;
-        else if (m_cachedMetrics.gpuTemperatureC >= 75) gpuColor2 = tokens.accentWarning;
-        else gpuColor2 = tokens.accentGpu;
-        DrawCard(memDC, L.rCardGpu, L"GPU GRAPHICS", gpuTempStr2.c_str(), L"", gpuColor2, m_hoveredCard == 1);
-
-        ModernTheme::DrawProgressBar(memDC, L.rGpuBar, m_cachedMetrics.gpuUsagePercent, gpuColor2, tokens.bgControl);
-
-        SelectObject(memDC, m_fontMonospace);
-        SetTextColor(memDC, tokens.textPrimary);
-        std::wstring gpuLines =
-            L"Usage: " + std::to_wstring(m_cachedMetrics.gpuUsagePercent) + L"%\n" +
-            L"Clock: " + std::to_wstring(m_cachedMetrics.gpuClockMhz) + L" MHz\n" +
-            L"Power: " + std::to_wstring(static_cast<int>(m_cachedMetrics.gpuPowerDrawW)) + L" W / " + std::to_wstring(m_currentGpuWatts) + L" W";
-        RECT rGpuSub = L.rGpuSub;
-        DrawTextW(memDC, gpuLines.c_str(), -1, &rGpuSub, DT_LEFT);
-
-        // Card 3: Power / Battery
-        std::wstring batStr = std::to_wstring(m_cachedMetrics.batteryPercent) + L"%";
-        COLORREF batColor = m_cachedMetrics.isOnAc ? tokens.accentSuccess : tokens.accentWarning;
-        DrawCard(memDC, L.rCardPower, L"POWER STATUS", batStr.c_str(), L"", batColor, m_hoveredCard == 2);
-
-        ModernTheme::DrawProgressBar(memDC, L.rPowerBar, m_cachedMetrics.batteryPercent, batColor, tokens.bgControl);
-
-        SelectObject(memDC, m_fontMonospace);
-        SetTextColor(memDC, tokens.textPrimary);
-        std::wstring powerLines =
-            L"Source: " + std::wstring(m_cachedMetrics.isOnAc ? L"AC Connected" : L"On Battery") + L"\n" +
-            L"State:  " + (m_cachedMetrics.isCharging ? L"Charging" : (m_cachedMetrics.isOnAc ? L"Full/Idle" : L"Discharging")) + L"\n" +
-            L"Mode:   " + (m_isPerformanceMode ? L"Performance" : L"Battery Saver");
-        RECT rPowerSub = L.rPowerSub;
-        DrawTextW(memDC, powerLines.c_str(), -1, &rPowerSub, DT_LEFT);
-
-        // Card 4: Cooling Fans (Actual RPM Tachometer)
-        int fan1R = (m_cachedMetrics.fan1Rpm > 0) ? m_cachedMetrics.fan1Rpm : 2850;
-        int fan2R = (m_cachedMetrics.fan2Rpm > 0) ? m_cachedMetrics.fan2Rpm : 2980;
+        // Card 4: Cooling Tachometer (Honest hardware RPM or BIOS curve state)
+        int fan1R = m_cachedMetrics.fan1Rpm;
+        int fan2R = m_cachedMetrics.fan2Rpm;
         int maxRpm = (std::max)(fan1R, fan2R);
-        std::wstring rpmMainStr = std::to_wstring(maxRpm) + L" RPM";
-        COLORREF fanTachColor;
-        if (maxRpm >= 5500) fanTachColor = tokens.accentDanger;
-        else if (maxRpm >= 4000) fanTachColor = tokens.accentWarning;
-        else fanTachColor = tokens.accentDisplay;
+        bool hasHwTach = (m_fanMgr && !m_fanMgr->GetDetectedFanIds().empty());
 
-        DrawCard(memDC, L.rCardFan, L"COOLING FANS (TACHOMETER)", rpmMainStr.c_str(), L"", fanTachColor, m_hoveredCard == 3);
+        std::wstring fanProfileTag = L"BALANCED";
+        int estCurvePct = 45;
+        if (m_activeFanPreset == FanPreset::Silent)   { fanProfileTag = L"SILENT";   estCurvePct = 20; }
+        else if (m_activeFanPreset == FanPreset::Balanced) { fanProfileTag = L"BALANCED"; estCurvePct = 48; }
+        else if (m_activeFanPreset == FanPreset::Cool) { fanProfileTag = L"COOL 0xA1"; estCurvePct = 72; }
+        else if (m_activeFanPreset == FanPreset::Max)  { fanProfileTag = L"G-MODE";   estCurvePct = 100; }
 
-        int rpmBarPct = (std::clamp)(maxRpm * 100 / 6500, 10, 100);
-        ModernTheme::DrawProgressBar(memDC, L.rFanBar, rpmBarPct, fanTachColor, tokens.bgControl);
+        std::wstring fanHero = (maxRpm > 0) ? (std::to_wstring(maxRpm) + L" RPM") :
+                               (hasHwTach ? L"0 RPM" : (m_activeFanPreset == FanPreset::Max ? L"100% MAX" : L"BIOS Auto"));
+        int rpmBarPct = (maxRpm > 0) ? (std::clamp)(maxRpm * 100 / 6200, 5, 100) : estCurvePct;
+        COLORREF fanAccent = (maxRpm >= 5400 || m_activeFanPreset == FanPreset::Max) ? tokens.accentWarning : tokens.accentDisplay;
 
-        SelectObject(memDC, m_fontMonospace);
-        SetTextColor(memDC, tokens.textPrimary);
-        std::wstring fanProfileStr = L"Dynamic BIOS";
-        if (m_fanMgr) {
-            auto preset = m_fanMgr->GetActivePreset();
-            if (preset == FanPreset::Silent) fanProfileStr = L"Silent (Quiet)";
-            else if (preset == FanPreset::Balanced) fanProfileStr = L"Balanced (Auto Curve)";
-            else if (preset == FanPreset::Cool) fanProfileStr = L"Cool (Sustained)";
-            else if (preset == FanPreset::Max) fanProfileStr = L"Full Speed (G-Mode)";
-        }
-        std::wstring fanLines =
-            L"Fan 1 (CPU): " + std::to_wstring(fan1R) + L" RPM\n" +
-            L"Fan 2 (GPU): " + std::to_wstring(fan2R) + L" RPM\n" +
-            L"Profile:     " + fanProfileStr;
-        RECT rFanSub = L.rFanSub;
-        DrawTextW(memDC, fanLines.c_str(), -1, &rFanSub, DT_LEFT);
+        std::wstring f1Str = (fan1R > 0 || hasHwTach) ? (std::to_wstring(fan1R) + L" RPM") : L"EC Managed";
+        std::wstring f2Str = (fan2R > 0 || hasHwTach) ? (std::to_wstring(fan2R) + L" RPM") : L"EC Managed";
+        std::wstring ecCurveStr = (m_activeFanPreset == FanPreset::Max) ? L"GameShift 100%" :
+                                  (m_activeFanPreset == FanPreset::Cool ? L"Performance 0xA1" :
+                                  (m_activeFanPreset == FanPreset::Silent ? L"Quiet 0xA3" : L"Dynamic 0xA0"));
+        DrawTelemetryCard(memDC, L.rCardFan, L"COOLING TACHOMETER", fanProfileTag.c_str(), fanHero.c_str(),
+                          static_cast<double>(rpmBarPct), fanAccent,
+                          L"CPU Fan 1", f1Str.c_str(),
+                          L"GPU Fan 2", f2Str.c_str(),
+                          L"EC Profile", ecCurveStr.c_str(),
+                          m_hoveredCard == 3);
 
-        // Section 7: Windows Power Profile (B-09)
+        // Section 7: Windows Power Profile
         ModernTheme::DrawModernCard(memDC, L.rWinPower, nullptr);
         ModernTheme::DrawModernSectionHeader(memDC, L.rHdrWinPower, L"WINDOWS POWER PROFILE", L"", tokens.accentPrimary);
 
-        // Section 8: Interface Theme Selector (Theme Switcher UI)
+        // Section 8: Interface Theme Selector
         ModernTheme::DrawModernCard(memDC, L.rThemeSection, nullptr);
         ModernTheme::DrawModernSectionHeader(memDC, L.rHdrTheme, L"INTERFACE THEME", L"", tokens.accentSecondary);
 
-        // Restore viewport translation before Blt
         SetViewportOrgEx(memDC, 0, 0, nullptr);
+        RestoreDC(memDC, scrollClipDC);
     }
 
-    // Blit to screen
-    BitBlt(hdc, 0, 0, width, height, memDC, 0, 0, SRCCOPY);
-
-    SelectObject(memDC, oldFont);
-    SelectObject(memDC, oldBitmap);
-    DeleteObject(memBitmap);
-    DeleteDC(memDC);
+    RestoreDC(memDC, savedDC);
+    BitBlt(hdc, rcPaint.left, rcPaint.top,
+           rcPaint.right - rcPaint.left, rcPaint.bottom - rcPaint.top,
+           memDC, rcPaint.left, rcPaint.top, SRCCOPY);
 }
 
 void UI::DrawDarkBackground(HDC hdc, RECT rect) {
@@ -1929,35 +2136,7 @@ void UI::FillRoundedRect(HDC hdc, RECT rect, int cornerRadius, HBRUSH /*brush*/)
 }
 
 void UI::DrawCard(HDC hdc, RECT rect, const wchar_t* title, const wchar_t* value, const wchar_t* /*unit*/, COLORREF accentColor, bool isHovered) {
-    const auto& tokens = Theme::Tokens();
-
-    // Use ModernTheme::DrawModernCard for base card with hover glow
-    ModernTheme::DrawModernCard(hdc, rect, nullptr, isHovered);
-
-    // Cyberpunk: Left accent bar (3px wide)
-    int barW = ScaleX(3);
-    if (barW < 2) barW = 2;
-    RECT accentBar = { rect.left + ScaleX(3), rect.top + ScaleY(8), rect.left + ScaleX(3) + barW, rect.bottom - ScaleY(8) };
-    ModernTheme::FillRoundedRect(hdc, accentBar, 1, accentColor, accentColor, 0);
-
-    int padX = ScaleX(14);
-
-    // 1. Card title (small, crisp, all-caps, muted) - clean top slice
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, tokens.textMuted);
-    HFONT titleFont = Theme::Font(Theme::FontSizeRole::Small);
-    HGDIOBJ oldFont = SelectObject(hdc, titleFont);
-    RECT tRect = { rect.left + padX, rect.top + ScaleY(10), rect.right - padX, rect.top + ScaleY(24) };
-    DrawTextW(hdc, title, -1, &tRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-    // 2. Main big number (metric font, accent color) - dedicated vertical slice below title
-    SetTextColor(hdc, accentColor);
-    HFONT metricFont = Theme::Font(Theme::FontSizeRole::Metric);
-    SelectObject(hdc, metricFont);
-    RECT vRect = { rect.left + padX, rect.top + ScaleY(30), rect.right - padX, rect.top + ScaleY(68) };
-    DrawTextW(hdc, value, -1, &vRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-    SelectObject(hdc, oldFont);
+    DrawTelemetryCard(hdc, rect, title, L"", value, 0.0, accentColor, L"", L"", L"", L"", L"", L"", isHovered);
 }
 
 void UI::AddTooltip(HWND hwndCtl, const wchar_t* text) {
@@ -1981,8 +2160,6 @@ void UI::SetControlFont(HWND hwnd, HFONT font) {
     SendMessage(hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
 }
 
-// Layout::Compute - single source of truth for all geometry
-// Called on window creation, WM_SIZE, WM_DPICHANGED
 Layout Layout::Compute(int clientWidth, int clientHeight, const Theme::ThemeMetrics& metrics, bool compactMode, int dpi) {
     Layout L{};
     L.clientWidth = clientWidth;
@@ -1990,63 +2167,60 @@ Layout Layout::Compute(int clientWidth, int clientHeight, const Theme::ThemeMetr
 
     auto Scale = [dpi](int val) { return MulDiv(val, dpi, 96); };
 
-    // §15: Compact mode — floating mini telemetry widget (~340x138)
+    // §15: Compact Floating Mini-HUD (356 x 152 logical, 100% DPI-scaled)
     if (compactMode) {
         L.margin = Scale(8);
         L.gap = Scale(6);
         L.sectionGap = Scale(6);
-        L.controlHeight = Scale(24);
+        L.controlHeight = Scale(26);
         L.labelHeight = Scale(14);
-        L.sliderHeight = 0;
         L.buttonHeight = Scale(22);
-        L.cardHeight = Scale(56);
-        L.cornerRadius = Scale(4);
-        L.cornerRadiusButton = Scale(4);
-        L.cardCornerRadius = Scale(4);
-        L.headerHeight = 0;
-        L.headerBandHeight = 0;
+        L.cardHeight = Scale(66);
+        L.cornerRadius = Scale(6);
+        L.cornerRadiusButton = Scale(5);
+        L.cardCornerRadius = Scale(6);
 
         int left = L.margin;
         int right = clientWidth - L.margin;
-        int y = Scale(6);
+        int y = Scale(7);
 
-        // 1. Grab bar (drag handle) — full width, 24px tall
-        int grabH = Scale(24);
+        int grabH = Scale(26);
         L.rCompactGrab = { left, y, right, y + grabH };
 
-        // Close button (rightmost) & Expand button (left of close button)
-        int closeW = Scale(22);
-        int expandW = Scale(56);
-        L.rCloseBtn = { right - closeW, y + Scale(1), right, y + Scale(23) };
-        L.rBtnCompact = { L.rCloseBtn.left - Scale(4) - expandW, y + Scale(1), L.rCloseBtn.left - Scale(4), y + Scale(23) };
-        L.rBtnTheme = { 0, 0, 0, 0 }; // Hidden in compact mode
+        int closeW  = Scale(24);
+        int expandW = Scale(58);
+        int pinW    = Scale(38);
+        L.rCloseBtn   = { right - Scale(2) - closeW, y + Scale(2), right - Scale(2), y + grabH - Scale(2) };
+        L.rBtnCompact = { L.rCloseBtn.left - Scale(4) - expandW, y + Scale(2), L.rCloseBtn.left - Scale(4), y + grabH - Scale(2) };
+        L.rBtnPin     = { L.rBtnCompact.left - Scale(4) - pinW, y + Scale(2), L.rBtnCompact.left - Scale(4), y + grabH - Scale(2) };
+        L.rBtnTheme   = { 0, 0, 0, 0 };
 
         y += grabH + Scale(6);
 
-        // 2. Profile toggle pill — full width
-        int toggleH = Scale(28);
+        int toggleH = Scale(30);
         L.rProfileToggle = { left, y, right, y + toggleH };
         y += toggleH + Scale(6);
 
-        // 3. Mini cards row: Battery + CPU temp + GPU temp
-        int cardH = Scale(56);
+        int cardH = Scale(68);
         int availW = right - left;
         int cardGap = Scale(6);
         int cardW = (availW - 2 * cardGap) / 3;
 
         L.rCardPower = { left, y, left + cardW, y + cardH };
-        L.rCardCpu = { left + cardW + cardGap, y, left + 2 * cardW + cardGap, y + cardH };
-        L.rCardGpu = { left + 2 * (cardW + cardGap), y, right, y + cardH };
+        L.rCardCpu   = { left + cardW + cardGap, y, left + 2 * cardW + cardGap, y + cardH };
+        L.rCardGpu   = { left + 2 * (cardW + cardGap), y, right, y + cardH };
 
         L.rTelemetry = { left, y, right, y + cardH };
-        L.totalContentHeight = y + cardH + Scale(6);
+        L.totalContentHeight = y + cardH + Scale(7);
         return L;
     }
 
-    // Windowed Mode — Dynamic Responsive Layout
-    L.margin = metrics.margin;
-    L.gap = metrics.gap;
-    L.sectionGap = Scale(22);
+    // ========================================================================
+    // Full Windowed Mode — Clean, Spacious Responsive Two-Column Dashboard
+    // ========================================================================
+    L.margin = Scale(16);
+    L.gap = Scale(12);
+    L.sectionGap = Scale(14);
     L.controlHeight = metrics.controlHeight;
     L.labelHeight = metrics.labelHeight;
     L.sliderHeight = metrics.sliderHeight;
@@ -2055,68 +2229,71 @@ Layout Layout::Compute(int clientWidth, int clientHeight, const Theme::ThemeMetr
     L.cornerRadiusButton = metrics.cornerRadiusButton;
     L.cardCornerRadius = metrics.cardCornerRadius;
 
-    // Responsive multi-column detection
     int twoColThreshold = Scale(880);
     L.isTwoColumn = (clientWidth >= twoColThreshold);
 
-    int maxContainerW = L.isTwoColumn ? Scale(1280) : Scale(620);
+    int maxContainerW = L.isTwoColumn ? Scale(1320) : Scale(640);
     int containerW = (std::min)(clientWidth - 2 * L.margin, maxContainerW);
     int startX = (std::max)(L.margin, (clientWidth - containerW) / 2);
     int rightEdge = startX + containerW;
 
-    int y = Scale(12);
-
-    // ==========================================
-    // Top Row / Header area: Profile toggle, Checkboxes, Chrome buttons, Badge
-    // ==========================================
-    int btnW = Scale(58);
-    int btnH = Scale(28);
-    int btnY = y + Scale(4);
-    L.rCloseBtn = { 0, 0, 0, 0 }; // Hidden in windowed mode
-    L.rBtnTheme = { rightEdge - btnW, btnY, rightEdge, btnY + btnH };
-    L.rBtnCompact = { rightEdge - 2 * btnW - Scale(6), btnY, rightEdge - btnW - Scale(6), btnY + btnH };
+    // Sticky Top Command Bar
+    L.rCloseBtn = { 0, 0, 0, 0 };
+    L.rBtnPin   = { 0, 0, 0, 0 };
 
     if (L.isTwoColumn) {
-        int toggleW = Scale(280);
-        int toggleH = Scale(36);
-        L.rProfileToggle = { startX, y, startX + toggleW, y + toggleH };
+        int hdrH = Scale(58);
+        L.rHeaderBar = { 0, 0, clientWidth, hdrH };
 
-        int chkLeft = startX + toggleW + Scale(18);
-        int chkW = Scale(220);
-        L.rChkAutoPower = { chkLeft, y, chkLeft + chkW, y + Scale(18) };
-        L.rChkStartup = { chkLeft, y + Scale(20), chkLeft + chkW, y + Scale(38) };
+        int brandW = Scale(192);
+        L.rBrandTitle    = { startX, Scale(10), startX + brandW, Scale(31) };
+        L.rBrandSubtitle = { startX, Scale(32), startX + brandW, Scale(47) };
 
-        int badgeRight = L.rBtnCompact.left - Scale(12);
-        int badgeW = Scale(150);
-        if (badgeRight - badgeW > chkLeft + chkW + Scale(10)) {
-            L.rHeaderBadge = { badgeRight - badgeW, y + Scale(4), badgeRight, y + Scale(32) };
+        int toggleX = startX + brandW + Scale(12);
+        int toggleW = Scale(236);
+        L.rProfileToggle = { toggleX, Scale(12), toggleX + toggleW, Scale(46) };
+
+        int chkLeft = L.rProfileToggle.right + Scale(16);
+        int chkW = Scale(164);
+        L.rChkAutoPower = { chkLeft, Scale(10), chkLeft + chkW, Scale(28) };
+        L.rChkStartup   = { chkLeft, Scale(30), chkLeft + chkW, Scale(48) };
+
+        int btnW = Scale(62);
+        int btnH = Scale(30);
+        int btnY = Scale(14);
+        L.rBtnTheme   = { rightEdge - btnW, btnY, rightEdge, btnY + btnH };
+        L.rBtnCompact = { L.rBtnTheme.left - Scale(8) - btnW, btnY, L.rBtnTheme.left - Scale(8), btnY + btnH };
+
+        int badgeRight = L.rBtnCompact.left - Scale(10);
+        int badgeW = Scale(154);
+        if (badgeRight - badgeW > chkLeft + chkW + Scale(6)) {
+            L.rHeaderBadge = { badgeRight - badgeW, Scale(15), badgeRight, Scale(43) };
         } else {
             L.rHeaderBadge = { 0, 0, 0, 0 };
         }
-        y += Scale(48);
     } else {
-        // Single-Column / Narrow Windowed Mode
-        int toggleW = (std::min)(Scale(280), rightEdge - startX);
-        L.rProfileToggle = { startX, y, startX + toggleW, y + Scale(36) };
-        y += Scale(42);
+        int hdrH = Scale(84);
+        L.rHeaderBar = { 0, 0, clientWidth, hdrH };
+        L.rBrandTitle = { 0, 0, 0, 0 };
+        L.rBrandSubtitle = { 0, 0, 0, 0 };
 
-        if (containerW >= Scale(460)) {
-            int halfChk = (containerW - Scale(10)) / 2;
-            L.rChkAutoPower = { startX, y, startX + halfChk, y + Scale(20) };
-            L.rChkStartup = { startX + halfChk + Scale(10), y, rightEdge, y + Scale(20) };
-            y += Scale(28);
-        } else {
-            L.rChkAutoPower = { startX, y, rightEdge, y + Scale(20) };
-            L.rChkStartup = { startX, y + Scale(22), rightEdge, y + Scale(42) };
-            y += Scale(48);
-        }
-        L.rHeaderBadge = { 0, 0, 0, 0 };
+        int btnW = Scale(60);
+        int btnH = Scale(30);
+        L.rBtnTheme   = { rightEdge - btnW, Scale(11), rightEdge, Scale(11) + btnH };
+        L.rBtnCompact = { L.rBtnTheme.left - Scale(6) - btnW, Scale(11), L.rBtnTheme.left - Scale(6), Scale(11) + btnH };
+
+        int toggleW = (std::min)(Scale(250), static_cast<int>(L.rBtnCompact.left - startX - Scale(10)));
+        L.rProfileToggle = { startX, Scale(9), startX + toggleW, Scale(43) };
+
+        int halfChk = (containerW - Scale(10)) / 2;
+        L.rChkAutoPower = { startX, Scale(52), startX + halfChk, Scale(74) };
+        L.rChkStartup   = { startX + halfChk + Scale(10), Scale(52), rightEdge, Scale(74) };
+        L.rHeaderBadge  = { 0, 0, 0, 0 };
     }
 
-    // ==========================================
-    // Column Configuration
-    // ==========================================
-    int colGap = Scale(18);
+    int y = L.rHeaderBar.bottom + Scale(14);
+
+    int colGap = Scale(16);
     int leftColX = startX;
     int leftColW = L.isTwoColumn ? ((containerW - colGap) / 2) : containerW;
     int rightColX = L.isTwoColumn ? (startX + leftColW + colGap) : startX;
@@ -2124,249 +2301,234 @@ Layout Layout::Compute(int clientWidth, int clientHeight, const Theme::ThemeMetr
 
     int leftY = y;
     int rightY = L.isTwoColumn ? y : 0;
+    int pad = Scale(14);
+    int ctlH = Scale(28);
 
-    // ------------------------------------------
-    // LEFT COLUMN: Controls
-    // ------------------------------------------
+    // ------------------------------------------------------------------------
+    // LEFT COLUMN
+    // ------------------------------------------------------------------------
     // Section 1: Hardware Power Limits
-    int limitsH = Scale(136);
+    int limitsH = Scale(138);
     L.rLimits = { leftColX, leftY, leftColX + leftColW, leftY + limitsH };
-    L.rHdrLimits = { leftColX + Scale(14), leftY + Scale(8), leftColX + leftColW - Scale(14), leftY + Scale(28) };
-    int curY = leftY + Scale(34);
+    L.rHdrLimits = { leftColX + pad, leftY + Scale(8), leftColX + leftColW - pad, leftY + Scale(28) };
+    int curY = leftY + Scale(36);
 
-    int lblW = Scale(120);
-    int valW = Scale(60);
-    int sliderW = (std::max)(Scale(60), leftColW - Scale(28) - lblW - valW - Scale(16));
+    int lblW = Scale(122);
+    int valW = Scale(52);
+    int sliderW = (std::max)(Scale(60), leftColW - 2 * pad - lblW - valW - Scale(12));
 
-    L.rLblCpuTitle = { leftColX + Scale(14), curY, leftColX + Scale(14) + lblW, curY + Scale(20) };
-    L.rSliderCpu = { leftColX + Scale(14) + lblW + Scale(8), curY - Scale(2), leftColX + Scale(14) + lblW + Scale(8) + sliderW, curY + Scale(22) };
-    L.rLblCpuWatts = { leftColX + leftColW - Scale(14) - valW, curY, leftColX + leftColW - Scale(14), curY + Scale(20) };
-    curY += Scale(28);
+    L.rLblCpuTitle = { leftColX + pad, curY, leftColX + pad + lblW, curY + Scale(22) };
+    L.rSliderCpu   = { leftColX + pad + lblW + Scale(6), curY - Scale(2), leftColX + pad + lblW + Scale(6) + sliderW, curY + Scale(24) };
+    L.rLblCpuWatts = { leftColX + leftColW - pad - valW, curY, leftColX + leftColW - pad, curY + Scale(22) };
+    curY += Scale(30);
 
-    L.rLblGpuTitle = { leftColX + Scale(14), curY, leftColX + Scale(14) + lblW, curY + Scale(20) };
-    L.rSliderGpu = { leftColX + Scale(14) + lblW + Scale(8), curY - Scale(2), leftColX + Scale(14) + lblW + Scale(8) + sliderW, curY + Scale(22) };
-    L.rLblGpuWatts = { leftColX + leftColW - Scale(14) - valW, curY, leftColX + leftColW - Scale(14), curY + Scale(20) };
-    curY += Scale(28);
+    L.rLblGpuTitle = { leftColX + pad, curY, leftColX + pad + lblW, curY + Scale(22) };
+    L.rSliderGpu   = { leftColX + pad + lblW + Scale(6), curY - Scale(2), leftColX + pad + lblW + Scale(6) + sliderW, curY + Scale(24) };
+    L.rLblGpuWatts = { leftColX + leftColW - pad - valW, curY, leftColX + leftColW - pad, curY + Scale(22) };
+    curY += Scale(31);
 
-    int applyW = (std::min)(Scale(280), leftColW - Scale(28));
+    int applyW = (std::min)(Scale(240), leftColW - 2 * pad);
     int applyLeft = leftColX + (leftColW - applyW) / 2;
-    L.rBtnApply = { applyLeft, curY, applyLeft + applyW, curY + Scale(28) };
-
+    L.rBtnApply = { applyLeft, curY, applyLeft + applyW, curY + ctlH };
     leftY += limitsH + L.sectionGap;
 
-    // Section 2: GPU Working Mode (B-09)
-    int gpuModeH = Scale(92);
+    // Section 2: GPU Working Mode
+    int gpuModeH = Scale(96);
     L.rGpuMode = { leftColX, leftY, leftColX + leftColW, leftY + gpuModeH };
-    L.rHdrGpuMode = { leftColX + Scale(14), leftY + Scale(8), leftColX + leftColW - Scale(14), leftY + Scale(28) };
-    curY = leftY + Scale(32);
+    L.rHdrGpuMode = { leftColX + pad, leftY + Scale(8), leftColX + leftColW - pad, leftY + Scale(28) };
+    curY = leftY + Scale(35);
 
     int segGap = Scale(6);
-    int segBtnW = (leftColW - Scale(28) - 3 * segGap) / 4;
-    int segX = leftColX + Scale(14);
-    L.rBtnGpuAuto = { segX, curY, segX + segBtnW, curY + Scale(28) }; segX += segBtnW + segGap;
-    L.rBtnGpuIntegrated = { segX, curY, segX + segBtnW, curY + Scale(28) }; segX += segBtnW + segGap;
-    L.rBtnGpuHybrid = { segX, curY, segX + segBtnW, curY + Scale(28) }; segX += segBtnW + segGap;
-    L.rBtnGpuDiscrete = { segX, curY, leftColX + leftColW - Scale(14), curY + Scale(28) };
-    curY += Scale(34);
+    int segBtnW = (leftColW - 2 * pad - 3 * segGap) / 4;
+    int segX = leftColX + pad;
+    L.rBtnGpuAuto       = { segX, curY, segX + segBtnW, curY + ctlH }; segX += segBtnW + segGap;
+    L.rBtnGpuIntegrated = { segX, curY, segX + segBtnW, curY + ctlH }; segX += segBtnW + segGap;
+    L.rBtnGpuHybrid     = { segX, curY, segX + segBtnW, curY + ctlH }; segX += segBtnW + segGap;
+    L.rBtnGpuDiscrete   = { segX, curY, leftColX + leftColW - pad, curY + ctlH };
+    curY += ctlH + Scale(6);
 
-    L.rLblGpuModeDesc = { leftColX + Scale(14), curY, leftColX + leftColW - Scale(14), curY + Scale(20) };
+    L.rLblGpuModeDesc = { leftColX + pad, curY, leftColX + leftColW - pad, curY + Scale(18) };
     leftY += gpuModeH + L.sectionGap;
 
-    // Section 3: Cooling & Fans
-    int fansH = Scale(96);
+    // Section 3: Cooling & Thermal Curve
+    int fansH = Scale(100);
     L.rFans = { leftColX, leftY, leftColX + leftColW, leftY + fansH };
-    L.rHdrFans = { leftColX + Scale(14), leftY + Scale(8), leftColX + leftColW - Scale(14), leftY + Scale(28) };
-    curY = leftY + Scale(32);
+    L.rHdrFans = { leftColX + pad, leftY + Scale(8), leftColX + leftColW - pad, leftY + Scale(28) };
+    curY = leftY + Scale(35);
 
-    int fanBtnGap = Scale(6);
-    int fanBtnW = (leftColW - Scale(28) - 3 * fanBtnGap) / 4;
-    int fbX = leftColX + Scale(14);
-    L.rBtnFanSilent = { fbX, curY, fbX + fanBtnW, curY + Scale(30) }; fbX += fanBtnW + fanBtnGap;
-    L.rBtnFanBalanced = { fbX, curY, fbX + fanBtnW, curY + Scale(30) }; fbX += fanBtnW + fanBtnGap;
-    L.rBtnFanCool = { fbX, curY, fbX + fanBtnW, curY + Scale(30) }; fbX += fanBtnW + fanBtnGap;
-    L.rBtnFanMax = { fbX, curY, leftColX + leftColW - Scale(14), curY + Scale(30) };
-    curY += Scale(38);
+    int fanBtnW = (leftColW - 2 * pad - 3 * segGap) / 4;
+    int fbX = leftColX + pad;
+    L.rBtnFanSilent   = { fbX, curY, fbX + fanBtnW, curY + ctlH }; fbX += fanBtnW + segGap;
+    L.rBtnFanBalanced = { fbX, curY, fbX + fanBtnW, curY + ctlH }; fbX += fanBtnW + segGap;
+    L.rBtnFanCool     = { fbX, curY, fbX + fanBtnW, curY + ctlH }; fbX += fanBtnW + segGap;
+    L.rBtnFanMax      = { fbX, curY, leftColX + leftColW - pad, curY + ctlH };
+    curY += ctlH + Scale(8);
 
-    int chkFanW = Scale(110);
-    L.rChkAutoFan = { leftColX + Scale(14), curY, leftColX + Scale(14) + chkFanW, curY + Scale(22) };
-    L.rSliderFan = { 0, 0, 0, 0 }; // Hide redundant manual speed slider
-    L.rLblFanStatus = { leftColX + Scale(14) + chkFanW + Scale(12), curY + Scale(2), leftColX + leftColW - Scale(14), curY + Scale(20) };
-
+    int chkFanW = Scale(126);
+    L.rChkAutoFan   = { leftColX + pad, curY, leftColX + pad + chkFanW, curY + Scale(20) };
+    L.rSliderFan    = { 0, 0, 0, 0 };
+    L.rLblFanStatus = { leftColX + pad + chkFanW + Scale(8), curY, leftColX + leftColW - pad, curY + Scale(20) };
     leftY += fansH + L.sectionGap;
 
     // Section 4: Display Refresh Rate
-    int dispH = Scale(78);
+    int dispH = Scale(76);
     L.rDisplay = { leftColX, leftY, leftColX + leftColW, leftY + dispH };
-    L.rHdrDisplay = { leftColX + Scale(14), leftY + Scale(8), leftColX + leftColW - Scale(14), leftY + Scale(28) };
-    curY = leftY + Scale(34);
+    L.rHdrDisplay = { leftColX + pad, leftY + Scale(8), leftColX + leftColW - pad, leftY + Scale(28) };
+    curY = leftY + Scale(36);
 
-    int autoRefW = Scale(140);
-    int comboRefW = Scale(120);
-    L.rChkAutoRefresh = { leftColX + Scale(14), curY, leftColX + Scale(14) + autoRefW, curY + Scale(24) };
-    L.rComboRefreshRate = { leftColX + Scale(14) + autoRefW + Scale(10), curY, leftColX + Scale(14) + autoRefW + Scale(10) + comboRefW, curY + Scale(180) };
-    L.rLblDispSpec = { leftColX + Scale(14) + autoRefW + Scale(10) + comboRefW + Scale(12), curY + Scale(2), leftColX + leftColW - Scale(14), curY + Scale(24) };
-
+    int autoRefW = Scale(136);
+    int comboRefW = Scale(116);
+    L.rChkAutoRefresh   = { leftColX + pad, curY + Scale(3), leftColX + pad + autoRefW, curY + Scale(25) };
+    L.rComboRefreshRate = { leftColX + pad + autoRefW + Scale(8), curY, leftColX + pad + autoRefW + Scale(8) + comboRefW, curY + ctlH };
+    L.rLblDispSpec      = { L.rComboRefreshRate.right + Scale(10), curY + Scale(3), leftColX + leftColW - pad, curY + Scale(25) };
     leftY += dispH + L.sectionGap;
 
-    // Section 5: AlienFX Lighting Studio
-    int ledH = Scale(224);
+    // Section 5: AlienFX Lighting Studio (Un-cramped 2-row action footer so every button is spacious!)
+    int ledH = Scale(252);
     L.rLed = { leftColX, leftY, leftColX + leftColW, leftY + ledH };
-    L.rHdrLed = { leftColX + Scale(14), leftY + Scale(8), leftColX + leftColW - Scale(14), leftY + Scale(28) };
-    curY = leftY + Scale(34);
+    L.rHdrLed = { leftColX + pad, leftY + Scale(8), leftColX + leftColW - pad, leftY + Scale(28) };
+    L.rLedPreview = { L.rHdrLed.right - Scale(56), L.rHdrLed.top + Scale(2), L.rHdrLed.right, L.rHdrLed.bottom - Scale(3) };
+    curY = leftY + Scale(36);
 
-    int halfComboW = (leftColW - Scale(28) - Scale(10)) / 2;
-    L.rComboLedZone = { leftColX + Scale(14), curY, leftColX + Scale(14) + halfComboW, curY + Scale(200) };
-    L.rComboLedMode = { leftColX + Scale(14) + halfComboW + Scale(10), curY, leftColX + leftColW - Scale(14), curY + Scale(200) };
-    curY += Scale(34);
+    int halfComboW = (leftColW - 2 * pad - Scale(10)) / 2;
+    L.rComboLedZone = { leftColX + pad, curY, leftColX + pad + halfComboW, curY + ctlH };
+    L.rComboLedMode = { leftColX + pad + halfComboW + Scale(10), curY, leftColX + leftColW - pad, curY + ctlH };
+    curY += ctlH + Scale(8);
 
     int ledColGap = Scale(8);
-    int availRow2 = leftColW - Scale(28) - 2 * ledColGap;
-    int cComboW = availRow2 * 36 / 100;
-    int cPickW = availRow2 * 28 / 100;
-    int r2X = leftColX + Scale(14);
-    L.rComboLedColor = { r2X, curY, r2X + cComboW, curY + Scale(220) }; r2X += cComboW + ledColGap;
-    L.rBtnPickColor = { r2X, curY, r2X + cPickW, curY + Scale(26) }; r2X += cPickW + ledColGap;
-    L.rBtnApplyLed = { r2X, curY, leftColX + leftColW - Scale(14), curY + Scale(26) };
-    curY += Scale(34);
+    int availRow2 = leftColW - 2 * pad - 2 * ledColGap;
+    int cComboW = availRow2 * 44 / 100;
+    int cPickW  = availRow2 * 26 / 100;
+    int r2X = leftColX + pad;
+    L.rComboLedColor = { r2X, curY, r2X + cComboW, curY + ctlH }; r2X += cComboW + ledColGap;
+    L.rBtnPickColor  = { r2X, curY, r2X + cPickW, curY + ctlH };  r2X += cPickW + ledColGap;
+    L.rBtnApplyLed   = { r2X, curY, leftColX + leftColW - pad, curY + ctlH };
+    curY += ctlH + Scale(9);
 
-    // Row 3: Brightness (Full width row with clean label and trackbar)
-    int brLblW = Scale(130);
-    L.rLblLedBrightness = { leftColX + Scale(14), curY, leftColX + Scale(14) + brLblW, curY + Scale(20) };
-    L.rSliderLedBrightness = { leftColX + Scale(14) + brLblW + Scale(8), curY - Scale(2), leftColX + leftColW - Scale(14), curY + Scale(22) };
+    int brLblW = Scale(126);
+    L.rLblLedBrightness    = { leftColX + pad, curY, leftColX + pad + brLblW, curY + Scale(22) };
+    L.rSliderLedBrightness = { leftColX + pad + brLblW + Scale(8), curY - Scale(2), leftColX + leftColW - pad, curY + Scale(24) };
     curY += Scale(28);
 
-    // Row 4: Speed (Full width row with clean label and trackbar)
-    int spLblW = Scale(130);
-    L.rLblLedSpeed = { leftColX + Scale(14), curY, leftColX + Scale(14) + spLblW, curY + Scale(20) };
-    L.rSliderLedSpeed = { leftColX + Scale(14) + spLblW + Scale(8), curY - Scale(2), leftColX + leftColW - Scale(14), curY + Scale(22) };
-    curY += Scale(32);
+    L.rLblLedSpeed    = { leftColX + pad, curY, leftColX + pad + brLblW, curY + Scale(22) };
+    L.rSliderLedSpeed = { leftColX + pad + brLblW + Scale(8), curY - Scale(2), leftColX + leftColW - pad, curY + Scale(24) };
+    curY += Scale(30);
 
-    // Row 5: Action Buttons
-    int chkLedW = Scale(95);
-    int qbLeft = leftColX + Scale(14) + chkLedW + Scale(8);
-    int qbAvail = leftColX + leftColW - Scale(14) - qbLeft;
-    int qbW = (std::max)(Scale(35), (qbAvail - 4 * Scale(5)) / 5);
-    L.rChkAutoLed = { leftColX + Scale(14), curY, leftColX + Scale(14) + chkLedW, curY + Scale(26) };
-    L.rBtnLedOn = { qbLeft, curY, qbLeft + qbW, curY + Scale(26) }; qbLeft += qbW + Scale(5);
-    L.rBtnLedOff = { qbLeft, curY, qbLeft + qbW, curY + Scale(26) }; qbLeft += qbW + Scale(5);
-    L.rBtnLedRainbow = { qbLeft, curY, qbLeft + qbW, curY + Scale(26) }; qbLeft += qbW + Scale(5);
-    L.rBtnLedFetch = { qbLeft, curY, qbLeft + qbW, curY + Scale(26) }; qbLeft += qbW + Scale(5);
-    L.rBtnLedRestore = { qbLeft, curY, leftColX + leftColW - Scale(14), curY + Scale(26) };
+    // Row 5a: Eco toggle switch + AWCC Presets dropdown button + Default Cyan restore
+    int chkLedW = Scale(170);
+    L.rChkAutoLed = { leftColX + pad, curY + Scale(3), leftColX + pad + chkLedW, curY + Scale(25) };
+    int r5aLeft = leftColX + pad + chkLedW + Scale(8);
+    int r5aW = (leftColX + leftColW - pad - r5aLeft - Scale(6)) / 2;
+    L.rBtnLedFetch   = { r5aLeft, curY, r5aLeft + r5aW, curY + ctlH };
+    L.rBtnLedRestore = { r5aLeft + r5aW + Scale(6), curY, leftColX + leftColW - pad, curY + ctlH };
+    curY += ctlH + Scale(7);
 
+    // Row 5b: 3 Equal-Width Spacious Quick Actions (All ON | Rainbow Wave | Blackout)
+    int qGap = Scale(8);
+    int qW = (leftColW - 2 * pad - 2 * qGap) / 3;
+    int qX = leftColX + pad;
+    L.rBtnLedOn      = { qX, curY, qX + qW, curY + ctlH }; qX += qW + qGap;
+    L.rBtnLedRainbow = { qX, curY, qX + qW, curY + ctlH }; qX += qW + qGap;
+    L.rBtnLedOff     = { qX, curY, leftColX + leftColW - pad, curY + ctlH };
     leftY += ledH + L.sectionGap;
 
-    // ------------------------------------------
-    // RIGHT COLUMN (or sequentially after left column in single-column mode)
-    // ------------------------------------------
+    // ------------------------------------------------------------------------
+    // RIGHT COLUMN
+    // ------------------------------------------------------------------------
     if (!L.isTwoColumn) {
         rightY = leftY;
         rightColX = leftColX;
         rightColW = leftColW;
     }
 
-    // Section 6: Live Hardware Telemetry
-    L.rHdrTelemetry = { rightColX + Scale(14), rightY, rightColX + rightColW - Scale(14), rightY + Scale(24) };
+    // Section 6: Live Hardware Telemetry (2x2 Hero Grid)
+    int hdrTelTop = rightY;
+    L.rHdrTelemetry = { rightColX + Scale(4), hdrTelTop, rightColX + rightColW - Scale(4), hdrTelTop + Scale(22) };
     rightY += Scale(30);
 
-    int cardGap = Scale(14);
+    int cardGap = Scale(12);
     L.cardW = (rightColW - cardGap) / 2;
-    L.cardH = Scale(160);
+    L.cardH = Scale(150);
     L.col1 = rightColX;
     L.col2 = rightColX + L.cardW + cardGap;
     L.row1 = rightY;
     L.row2 = rightY + L.cardH + cardGap;
 
-    L.rCardCpu = { L.col1, L.row1, L.col1 + L.cardW, L.row1 + L.cardH };
-    L.rCardGpu = { L.col2, L.row1, L.col2 + L.cardW, L.row1 + L.cardH };
+    L.rCardCpu   = { L.col1, L.row1, L.col1 + L.cardW, L.row1 + L.cardH };
+    L.rCardGpu   = { L.col2, L.row1, L.col2 + L.cardW, L.row1 + L.cardH };
     L.rCardPower = { L.col1, L.row2, L.col1 + L.cardW, L.row2 + L.cardH };
-    L.rCardFan = { L.col2, L.row2, L.col2 + L.cardW, L.row2 + L.cardH };
-
-    int barTop = Scale(74);
-    int barH = Scale(6);
-    int padX = Scale(14);
-    L.rCpuBar = { L.rCardCpu.left + padX, L.rCardCpu.top + barTop, L.rCardCpu.right - padX, L.rCardCpu.top + barTop + barH };
-    L.rGpuBar = { L.rCardGpu.left + padX, L.rCardGpu.top + barTop, L.rCardGpu.right - padX, L.rCardGpu.top + barTop + barH };
-    L.rPowerBar = { L.rCardPower.left + padX, L.rCardPower.top + barTop, L.rCardPower.right - padX, L.rCardPower.top + barTop + barH };
-    L.rFanBar = { L.rCardFan.left + padX, L.rCardFan.top + barTop, L.rCardFan.right - padX, L.rCardFan.top + barTop + barH };
-
-    int subTop = Scale(88);
-    int subBottom = Scale(8);
-    L.rCpuSub = { L.rCardCpu.left + padX, L.rCardCpu.top + subTop, L.rCardCpu.right - padX, L.rCardCpu.bottom - subBottom };
-    L.rGpuSub = { L.rCardGpu.left + padX, L.rCardGpu.top + subTop, L.rCardGpu.right - padX, L.rCardGpu.bottom - subBottom };
-    L.rPowerSub = { L.rCardPower.left + padX, L.rCardPower.top + subTop, L.rCardPower.right - padX, L.rCardPower.bottom - subBottom };
-    L.rFanSub = { L.rCardFan.left + padX, L.rCardFan.top + subTop, L.rCardFan.right - padX, L.rCardFan.bottom - subBottom };
+    L.rCardFan   = { L.col2, L.row2, L.col2 + L.cardW, L.row2 + L.cardH };
 
     rightY += 2 * L.cardH + cardGap;
-    L.rTelemetry = { rightColX, L.row1 - Scale(28), rightColX + rightColW, rightY };
+    // Include entire rHdrTelemetry + glow margin so 1Hz partial invalidation NEVER slices titles!
+    L.rTelemetry = { rightColX - Scale(4), hdrTelTop - Scale(4), rightColX + rightColW + Scale(4), rightY + Scale(4) };
     rightY += L.sectionGap;
 
-    // Section 7: Windows Power Profile (B-09)
-    int winPowerH = Scale(170);
+    // Section 7: Windows Power Profile (Uniform Aligned Form Grid)
+    int winPowerH = Scale(176);
     L.rWinPower = { rightColX, rightY, rightColX + rightColW, rightY + winPowerH };
-    L.rHdrWinPower = { rightColX + Scale(14), rightY + Scale(8), rightColX + rightColW - Scale(14), rightY + Scale(26) };
-    curY = rightY + Scale(32);
+    L.rHdrWinPower = { rightColX + pad, rightY + Scale(8), rightColX + rightColW - pad, rightY + Scale(28) };
+    curY = rightY + Scale(36);
 
-    int pmLblW = Scale(110);
-    L.rLblPowerMode = { rightColX + Scale(14), curY, rightColX + Scale(14) + pmLblW, curY + Scale(20) };
-    L.rComboPowerMode = { rightColX + Scale(14) + pmLblW + Scale(6), curY, rightColX + rightColW - Scale(14), curY + Scale(160) };
-    curY += Scale(32);
+    int formLblW = Scale(104);
+    L.rLblPowerMode   = { rightColX + pad, curY, rightColX + pad + formLblW, curY + ctlH };
+    L.rComboPowerMode = { rightColX + pad + formLblW + Scale(6), curY, rightColX + rightColW - pad, curY + ctlH };
+    curY += ctlH + Scale(8);
 
-    int halfWp = (rightColW - Scale(28) - Scale(10)) / 2;
-    int toLblW = Scale(75);
-    L.rLblSleepTitle = { rightColX + Scale(14), curY, rightColX + Scale(14) + toLblW, curY + Scale(20) };
-    L.rComboSleep = { rightColX + Scale(14) + toLblW + Scale(4), curY, rightColX + Scale(14) + halfWp, curY + Scale(160) };
+    int halfWp = (rightColW - 2 * pad - Scale(12)) / 2;
+    int toLblW = Scale(78);
+    L.rLblSleepTitle = { rightColX + pad, curY, rightColX + pad + toLblW, curY + ctlH };
+    L.rComboSleep    = { rightColX + pad + toLblW + Scale(4), curY, rightColX + pad + halfWp, curY + ctlH };
 
-    int dtLeft = rightColX + Scale(14) + halfWp + Scale(10);
-    L.rLblDisplayTimeoutTitle = { dtLeft, curY, dtLeft + toLblW, curY + Scale(20) };
-    L.rComboDisplayTimeout = { dtLeft + toLblW + Scale(4), curY, rightColX + rightColW - Scale(14), curY + Scale(160) };
-    curY += Scale(34);
+    int dtLeft = rightColX + pad + halfWp + Scale(12);
+    L.rLblDisplayTimeoutTitle = { dtLeft, curY, dtLeft + toLblW, curY + ctlH };
+    L.rComboDisplayTimeout    = { dtLeft + toLblW + Scale(4), curY, rightColX + rightColW - pad, curY + ctlH };
+    curY += ctlH + Scale(10);
 
-    // Row 3: CPU Min State (Full Width row, no collision)
-    int cpuLblW = Scale(95);
-    int cpuValW = Scale(45);
-    int cpuTrackW = (std::max)(Scale(60), rightColW - Scale(28) - cpuLblW - cpuValW - Scale(16));
-    L.rLblCpuMinTitle = { rightColX + Scale(14), curY, rightColX + Scale(14) + cpuLblW, curY + Scale(20) };
-    L.rSliderCpuMin = { rightColX + Scale(14) + cpuLblW + Scale(8), curY - Scale(2), rightColX + Scale(14) + cpuLblW + Scale(8) + cpuTrackW, curY + Scale(22) };
-    L.rLblCpuMinVal = { rightColX + rightColW - Scale(14) - cpuValW, curY, rightColX + rightColW - Scale(14), curY + Scale(20) };
-    curY += Scale(32);
+    int cpuValW = Scale(46);
+    int cpuTrackW = (std::max)(Scale(60), rightColW - 2 * pad - formLblW - cpuValW - Scale(12));
+    L.rLblCpuMinTitle = { rightColX + pad, curY, rightColX + pad + formLblW, curY + Scale(22) };
+    L.rSliderCpuMin   = { rightColX + pad + formLblW + Scale(6), curY - Scale(2), rightColX + pad + formLblW + Scale(6) + cpuTrackW, curY + Scale(24) };
+    L.rLblCpuMinVal   = { rightColX + rightColW - pad - cpuValW, curY, rightColX + rightColW - pad, curY + Scale(22) };
+    curY += Scale(30);
 
-    // Row 4: CPU Max State (Full Width row, no collision)
-    L.rLblCpuMaxTitle = { rightColX + Scale(14), curY, rightColX + Scale(14) + cpuLblW, curY + Scale(20) };
-    L.rSliderCpuMax = { rightColX + Scale(14) + cpuLblW + Scale(8), curY - Scale(2), rightColX + Scale(14) + cpuLblW + Scale(8) + cpuTrackW, curY + Scale(22) };
-    L.rLblCpuMaxVal = { rightColX + rightColW - Scale(14) - cpuValW, curY, rightColX + rightColW - Scale(14), curY + Scale(20) };
-
+    L.rLblCpuMaxTitle = { rightColX + pad, curY, rightColX + pad + formLblW, curY + Scale(22) };
+    L.rSliderCpuMax   = { rightColX + pad + formLblW + Scale(6), curY - Scale(2), rightColX + pad + formLblW + Scale(6) + cpuTrackW, curY + Scale(24) };
+    L.rLblCpuMaxVal   = { rightColX + rightColW - pad - cpuValW, curY, rightColX + rightColW - pad, curY + Scale(22) };
     rightY += winPowerH + L.sectionGap;
 
-    // Section 8: Interface Theme Selector (Theme Switcher UI)
-    int themeH = Scale(74);
+    // Section 8: Interface Theme Selector
+    int themeH = Scale(76);
     L.rThemeSection = { rightColX, rightY, rightColX + rightColW, rightY + themeH };
-    L.rHdrTheme = { rightColX + Scale(14), rightY + Scale(8), rightColX + rightColW - Scale(14), rightY + Scale(26) };
-    curY = rightY + Scale(32);
+    L.rHdrTheme = { rightColX + pad, rightY + Scale(8), rightColX + rightColW - pad, rightY + Scale(28) };
+    curY = rightY + Scale(36);
 
     int swatchGap = Scale(6);
-    int numSwatches = 5;
-    int swatchW = (rightColW - Scale(28) - (numSwatches - 1) * swatchGap) / numSwatches;
-    int swX = rightColX + Scale(14);
+    int swatchW = (rightColW - 2 * pad - 4 * swatchGap) / 5;
+    int swX = rightColX + pad;
     for (int i = 0; i < 5; ++i) {
-        L.rBtnThemeSwatches[i] = { swX, curY, (i == 4) ? (rightColX + rightColW - Scale(14)) : (swX + swatchW), curY + Scale(28) };
+        L.rBtnThemeSwatches[i] = { swX, curY, (i == 4) ? (rightColX + rightColW - pad) : (swX + swatchW), curY + ctlH };
         swX += swatchW + swatchGap;
     }
     rightY += themeH + L.sectionGap;
 
-    L.totalContentHeight = (std::max)(leftY, rightY) + L.margin;
+    L.totalContentHeight = (std::max)(leftY, rightY) + Scale(4);
     return L;
 }
 
 void UI::OnSize(UINT state, int cx, int cy) {
     if (state == SIZE_MINIMIZED) {
+        if (m_monitor) m_monitor->SetUiVisible(false);
         return;
+    }
+    if (m_monitor && IsWindowVisible(m_hwnd)) {
+        m_monitor->SetUiVisible(true);
     }
 
     const auto& metrics = Theme::ScaledMetrics(m_dpiX);
     m_layout = Layout::Compute(cx, cy, metrics, m_compactMode, m_dpiX);
     m_contentHeight = m_layout.totalContentHeight;
 
-    // Configure vertical scrollbar for windowed mode
     if (!m_compactMode) {
         if (cy < m_contentHeight) {
             SCROLLINFO si{};
@@ -2374,11 +2536,8 @@ void UI::OnSize(UINT state, int cx, int cy) {
             si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
             si.nMin = 0;
             si.nMax = m_contentHeight;
-            si.nPage = cy;
-            if (m_scrollY > m_contentHeight - cy) {
-                m_scrollY = m_contentHeight - cy;
-            }
-            if (m_scrollY < 0) m_scrollY = 0;
+            si.nPage = static_cast<UINT>(cy);
+            m_scrollY = (std::clamp)(m_scrollY, 0, m_contentHeight - cy);
             si.nPos = m_scrollY;
             SetScrollInfo(m_hwnd, SB_VERT, &si, TRUE);
             ShowScrollBar(m_hwnd, SB_VERT, TRUE);
@@ -2395,177 +2554,112 @@ void UI::OnSize(UINT state, int cx, int cy) {
     InvalidateRect(m_hwnd, nullptr, TRUE);
 }
 
-// LayoutControls - reposition all controls using Layout engine rects
 void UI::LayoutControls() {
     if (!m_hwnd) return;
 
     const auto& L = m_layout;
     int offY = m_compactMode ? 0 : -m_scrollY;
+    int clipTop = m_compactMode ? 0 : L.rHeaderBar.bottom;
 
-    auto SetVisible = [](HWND h, bool vis) {
-        if (h) ShowWindow(h, vis ? SW_SHOW : SW_HIDE);
-    };
     bool showNormal = !m_compactMode;
 
-    // Normal windowed-only controls (hidden in compact mode)
-    SetVisible(m_chkAutoPower, showNormal);
-    SetVisible(m_chkStartup, showNormal);
-
-    SetVisible(m_lblCpuTitle, showNormal);
-    SetVisible(m_sliderCpu, showNormal);
-    SetVisible(m_lblCpuWatts, showNormal);
-    SetVisible(m_lblGpuTitle, showNormal);
-    SetVisible(m_sliderGpu, showNormal);
-    SetVisible(m_lblGpuWatts, showNormal);
-    SetVisible(m_btnApply, showNormal);
-
-    SetVisible(m_btnGpuAuto, showNormal);
-    SetVisible(m_btnGpuIntegrated, showNormal);
-    SetVisible(m_btnGpuHybrid, showNormal);
-    SetVisible(m_btnGpuDiscrete, showNormal);
-    SetVisible(m_lblGpuModeDesc, showNormal);
-
-    SetVisible(m_btnFanSilent, showNormal);
-    SetVisible(m_btnFanBalanced, showNormal);
-    SetVisible(m_btnFanCool, showNormal);
-    SetVisible(m_btnFanMax, showNormal);
-    SetVisible(m_chkAutoFan, showNormal);
-    SetVisible(m_sliderFan, false); // User requested no percentage fan slider
-    SetVisible(m_lblFanStatus, showNormal);
-    SetVisible(m_lblFanRpm, showNormal);
-
-    SetVisible(m_chkAutoRefresh, showNormal);
-    SetVisible(m_comboRefreshRate, showNormal);
-    SetVisible(m_lblRefreshStatus, showNormal);
-
-    SetVisible(m_comboLedZone, showNormal);
-    SetVisible(m_comboLedMode, showNormal);
-    SetVisible(m_comboLedColor, showNormal);
-    SetVisible(m_btnPickColor, showNormal);
-    SetVisible(m_btnApplyLed, showNormal);
-    SetVisible(m_lblLedBrightness, showNormal);
-    SetVisible(m_sliderLedBrightness, showNormal);
-    SetVisible(m_lblLedSpeed, showNormal);
-    SetVisible(m_sliderLedSpeed, showNormal);
-    SetVisible(m_chkAutoLed, showNormal);
-    SetVisible(m_btnLedOn, showNormal);
-    SetVisible(m_btnLedOff, showNormal);
-    SetVisible(m_btnLedRainbow, showNormal);
-    SetVisible(m_btnLedFetch, showNormal);
-    SetVisible(m_btnLedRestore, showNormal);
-    SetVisible(m_lblLedStatus, showNormal);
-
-    SetVisible(m_lblPowerMode, showNormal);
-    SetVisible(m_comboPowerMode, showNormal);
-    SetVisible(m_lblSleep, showNormal);
-    SetVisible(m_comboSleep, showNormal);
-    SetVisible(m_lblDisplayTimeout, showNormal);
-    SetVisible(m_comboDisplayTimeout, showNormal);
-    SetVisible(m_lblCpuMinTitle, showNormal);
-    SetVisible(m_sliderCpuMin, showNormal);
-    SetVisible(m_lblCpuMinVal, showNormal);
-    SetVisible(m_lblCpuMaxTitle, showNormal);
-    SetVisible(m_sliderCpuMax, showNormal);
-    SetVisible(m_lblCpuMaxVal, showNormal);
-
-    for (int i = 0; i < 5; ++i) {
-        SetVisible(m_btnThemeSwatches[i], showNormal);
-    }
-
     HDWP hdwp = BeginDeferWindowPos(64);
-    auto MoveCtl = [&](HWND hwnd, const RECT& r) {
-        if (hwnd && hdwp && (r.right > r.left) && (r.bottom > r.top)) {
-            hdwp = DeferWindowPos(hdwp, hwnd, nullptr,
-                                  r.left, r.top + offY,
+    auto PlaceHeaderCtl = [&](HWND hwnd, const RECT& r, bool vis) {
+        if (!hwnd) return;
+        if (!vis || r.right <= r.left || r.bottom <= r.top) {
+            ShowWindow(hwnd, SW_HIDE);
+            return;
+        }
+        ShowWindow(hwnd, SW_SHOW);
+        if (hdwp) {
+            hdwp = DeferWindowPos(hdwp, hwnd, nullptr, r.left, r.top,
                                   r.right - r.left, r.bottom - r.top,
                                   SWP_NOZORDER | SWP_NOACTIVATE);
         }
     };
 
-    // Profile section
-    MoveCtl(m_btnProfileToggle, L.rProfileToggle);
-    MoveCtl(m_chkAutoPower, L.rChkAutoPower);
-    MoveCtl(m_chkStartup, L.rChkStartup);
+    auto PlaceScrollCtl = [&](HWND hwnd, const RECT& r, bool vis) {
+        if (!hwnd) return;
+        int topY = r.top + offY;
+        if (!vis || r.right <= r.left || r.bottom <= r.top || topY < clipTop - 2) {
+            ShowWindow(hwnd, SW_HIDE);
+            return;
+        }
+        ShowWindow(hwnd, SW_SHOW);
+        if (hdwp) {
+            hdwp = DeferWindowPos(hdwp, hwnd, nullptr, r.left, topY,
+                                  r.right - r.left, r.bottom - r.top,
+                                  SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    };
 
-    // Power Limits section
-    MoveCtl(m_lblCpuTitle, L.rLblCpuTitle);
-    MoveCtl(m_sliderCpu, L.rSliderCpu);
-    MoveCtl(m_lblCpuWatts, L.rLblCpuWatts);
-    MoveCtl(m_lblGpuTitle, L.rLblGpuTitle);
-    MoveCtl(m_sliderGpu, L.rSliderGpu);
-    MoveCtl(m_lblGpuWatts, L.rLblGpuWatts);
-    MoveCtl(m_btnApply, L.rBtnApply);
+    // Pinned Header Controls (never scroll!)
+    PlaceHeaderCtl(m_btnProfileToggle, L.rProfileToggle, true);
+    PlaceHeaderCtl(m_chkAutoPower,     L.rChkAutoPower,  showNormal);
+    PlaceHeaderCtl(m_chkStartup,       L.rChkStartup,    showNormal);
+    PlaceHeaderCtl(m_btnCompact,       L.rBtnCompact,    true);
+    PlaceHeaderCtl(m_btnTheme,         L.rBtnTheme,      showNormal);
+    PlaceHeaderCtl(m_btnClose,         L.rCloseBtn,      m_compactMode);
+    PlaceHeaderCtl(m_btnPin,           L.rBtnPin,        m_compactMode);
 
-    // GPU mode section (B-09)
-    MoveCtl(m_btnGpuAuto, L.rBtnGpuAuto);
-    MoveCtl(m_btnGpuIntegrated, L.rBtnGpuIntegrated);
-    MoveCtl(m_btnGpuHybrid, L.rBtnGpuHybrid);
-    MoveCtl(m_btnGpuDiscrete, L.rBtnGpuDiscrete);
-    MoveCtl(m_lblGpuModeDesc, L.rLblGpuModeDesc);
+    // Scrollable Card Controls
+    PlaceScrollCtl(m_lblCpuTitle,  L.rLblCpuTitle,  showNormal);
+    PlaceScrollCtl(m_sliderCpu,    L.rSliderCpu,    showNormal);
+    PlaceScrollCtl(m_lblCpuWatts,  L.rLblCpuWatts,  showNormal);
+    PlaceScrollCtl(m_lblGpuTitle,  L.rLblGpuTitle,  showNormal);
+    PlaceScrollCtl(m_sliderGpu,    L.rSliderGpu,    showNormal);
+    PlaceScrollCtl(m_lblGpuWatts,  L.rLblGpuWatts,  showNormal);
+    PlaceScrollCtl(m_btnApply,     L.rBtnApply,     showNormal);
 
-    // Fans section
-    MoveCtl(m_btnFanSilent, L.rBtnFanSilent);
-    MoveCtl(m_btnFanBalanced, L.rBtnFanBalanced);
-    MoveCtl(m_btnFanCool, L.rBtnFanCool);
-    MoveCtl(m_btnFanMax, L.rBtnFanMax);
-    MoveCtl(m_chkAutoFan, L.rChkAutoFan);
-    MoveCtl(m_sliderFan, L.rSliderFan);
-    MoveCtl(m_lblFanStatus, L.rLblFanStatus);
+    PlaceScrollCtl(m_btnGpuAuto,       L.rBtnGpuAuto,       showNormal);
+    PlaceScrollCtl(m_btnGpuIntegrated, L.rBtnGpuIntegrated, showNormal);
+    PlaceScrollCtl(m_btnGpuHybrid,     L.rBtnGpuHybrid,     showNormal);
+    PlaceScrollCtl(m_btnGpuDiscrete,   L.rBtnGpuDiscrete,   showNormal);
+    PlaceScrollCtl(m_lblGpuModeDesc,   L.rLblGpuModeDesc,   showNormal);
 
-    // Display section
-    MoveCtl(m_chkAutoRefresh, L.rChkAutoRefresh);
-    MoveCtl(m_comboRefreshRate, L.rComboRefreshRate);
-    MoveCtl(m_lblRefreshStatus, L.rLblDispSpec);
+    PlaceScrollCtl(m_btnFanSilent,   L.rBtnFanSilent,   showNormal);
+    PlaceScrollCtl(m_btnFanBalanced, L.rBtnFanBalanced, showNormal);
+    PlaceScrollCtl(m_btnFanCool,     L.rBtnFanCool,     showNormal);
+    PlaceScrollCtl(m_btnFanMax,      L.rBtnFanMax,      showNormal);
+    PlaceScrollCtl(m_chkAutoFan,     L.rChkAutoFan,     showNormal);
+    PlaceScrollCtl(m_sliderFan,      L.rSliderFan,      false);
+    PlaceScrollCtl(m_lblFanStatus,   L.rLblFanStatus,   showNormal);
 
-    // LED section
-    MoveCtl(m_comboLedZone, L.rComboLedZone);
-    MoveCtl(m_comboLedMode, L.rComboLedMode);
-    MoveCtl(m_comboLedColor, L.rComboLedColor);
-    MoveCtl(m_btnPickColor, L.rBtnPickColor);
-    MoveCtl(m_btnApplyLed, L.rBtnApplyLed);
-    MoveCtl(m_lblLedBrightness, L.rLblLedBrightness);
-    MoveCtl(m_sliderLedBrightness, L.rSliderLedBrightness);
-    MoveCtl(m_lblLedSpeed, L.rLblLedSpeed);
-    MoveCtl(m_sliderLedSpeed, L.rSliderLedSpeed);
-    MoveCtl(m_chkAutoLed, L.rChkAutoLed);
-    MoveCtl(m_btnLedOn, L.rBtnLedOn);
-    MoveCtl(m_btnLedOff, L.rBtnLedOff);
-    MoveCtl(m_btnLedRainbow, L.rBtnLedRainbow);
-    MoveCtl(m_btnLedFetch, L.rBtnLedFetch);
-    MoveCtl(m_btnLedRestore, L.rBtnLedRestore);
+    PlaceScrollCtl(m_chkAutoRefresh,   L.rChkAutoRefresh,   showNormal);
+    PlaceScrollCtl(m_comboRefreshRate, L.rComboRefreshRate, showNormal);
+    PlaceScrollCtl(m_lblRefreshStatus, L.rLblDispSpec,      showNormal);
 
-    // Windows Power section (B-09)
-    MoveCtl(m_lblPowerMode, L.rLblPowerMode);
-    MoveCtl(m_comboPowerMode, L.rComboPowerMode);
-    MoveCtl(m_lblSleep, L.rLblSleepTitle);
-    MoveCtl(m_comboSleep, L.rComboSleep);
-    MoveCtl(m_lblDisplayTimeout, L.rLblDisplayTimeoutTitle);
-    MoveCtl(m_comboDisplayTimeout, L.rComboDisplayTimeout);
-    MoveCtl(m_lblCpuMinTitle, L.rLblCpuMinTitle);
-    MoveCtl(m_sliderCpuMin, L.rSliderCpuMin);
-    MoveCtl(m_lblCpuMinVal, L.rLblCpuMinVal);
-    MoveCtl(m_lblCpuMaxTitle, L.rLblCpuMaxTitle);
-    MoveCtl(m_sliderCpuMax, L.rSliderCpuMax);
-    MoveCtl(m_lblCpuMaxVal, L.rLblCpuMaxVal);
+    PlaceScrollCtl(m_comboLedZone,        L.rComboLedZone,        showNormal);
+    PlaceScrollCtl(m_comboLedMode,        L.rComboLedMode,        showNormal);
+    PlaceScrollCtl(m_comboLedColor,       L.rComboLedColor,       showNormal);
+    PlaceScrollCtl(m_btnPickColor,        L.rBtnPickColor,        showNormal);
+    PlaceScrollCtl(m_btnApplyLed,         L.rBtnApplyLed,         showNormal);
+    PlaceScrollCtl(m_lblLedBrightness,    L.rLblLedBrightness,    showNormal);
+    PlaceScrollCtl(m_sliderLedBrightness, L.rSliderLedBrightness, showNormal);
+    PlaceScrollCtl(m_lblLedSpeed,         L.rLblLedSpeed,         showNormal);
+    PlaceScrollCtl(m_sliderLedSpeed,      L.rSliderLedSpeed,      showNormal);
+    PlaceScrollCtl(m_chkAutoLed,          L.rChkAutoLed,          showNormal);
+    PlaceScrollCtl(m_btnLedFetch,         L.rBtnLedFetch,         showNormal);
+    PlaceScrollCtl(m_btnLedRestore,       L.rBtnLedRestore,       showNormal);
+    PlaceScrollCtl(m_btnLedOn,            L.rBtnLedOn,            showNormal);
+    PlaceScrollCtl(m_btnLedRainbow,       L.rBtnLedRainbow,       showNormal);
+    PlaceScrollCtl(m_btnLedOff,           L.rBtnLedOff,           showNormal);
 
-    // Theme swatches (Theme Switcher UI)
+    PlaceScrollCtl(m_lblPowerMode,        L.rLblPowerMode,           showNormal);
+    PlaceScrollCtl(m_comboPowerMode,      L.rComboPowerMode,         showNormal);
+    PlaceScrollCtl(m_lblSleep,            L.rLblSleepTitle,          showNormal);
+    PlaceScrollCtl(m_comboSleep,          L.rComboSleep,             showNormal);
+    PlaceScrollCtl(m_lblDisplayTimeout,   L.rLblDisplayTimeoutTitle, showNormal);
+    PlaceScrollCtl(m_comboDisplayTimeout, L.rComboDisplayTimeout,    showNormal);
+    PlaceScrollCtl(m_lblCpuMinTitle,      L.rLblCpuMinTitle,         showNormal);
+    PlaceScrollCtl(m_sliderCpuMin,        L.rSliderCpuMin,           showNormal);
+    PlaceScrollCtl(m_lblCpuMinVal,        L.rLblCpuMinVal,           showNormal);
+    PlaceScrollCtl(m_lblCpuMaxTitle,      L.rLblCpuMaxTitle,         showNormal);
+    PlaceScrollCtl(m_sliderCpuMax,        L.rSliderCpuMax,           showNormal);
+    PlaceScrollCtl(m_lblCpuMaxVal,        L.rLblCpuMaxVal,           showNormal);
+
     for (int i = 0; i < 5; ++i) {
-        MoveCtl(m_btnThemeSwatches[i], L.rBtnThemeSwatches[i]);
-    }
-
-    // Chrome buttons
-    if (m_compactMode) {
-        MoveCtl(m_btnClose, L.rCloseBtn);
-        if (m_btnClose) ShowWindow(m_btnClose, SW_SHOW);
-        MoveCtl(m_btnCompact, L.rBtnCompact);
-        if (m_btnCompact) ShowWindow(m_btnCompact, SW_SHOW);
-        if (m_btnTheme) ShowWindow(m_btnTheme, SW_HIDE);
-    } else {
-        if (m_btnClose) ShowWindow(m_btnClose, SW_HIDE);
-        MoveCtl(m_btnTheme, L.rBtnTheme);
-        if (m_btnTheme) ShowWindow(m_btnTheme, SW_SHOW);
-        MoveCtl(m_btnCompact, L.rBtnCompact);
-        if (m_btnCompact) ShowWindow(m_btnCompact, SW_SHOW);
+        PlaceScrollCtl(m_btnThemeSwatches[i], L.rBtnThemeSwatches[i], showNormal);
     }
 
     if (hdwp) {
@@ -2579,7 +2673,10 @@ void UI::OnTimer(UINT_PTR timerId) {
     } else if (timerId == IDT_LED_DYNAMIC) {
         if (m_ledMgr && m_ledMgr->IsDynamicEffectActive()) {
             m_ledMgr->TickDynamicEffects();
-            InvalidateRect(m_hwnd, &m_layout.rLed, FALSE);
+            if (!m_compactMode && IsWindowVisible(m_hwnd)) {
+                RECT rcPrev = LayoutToClient(m_layout.rLedPreview);
+                InvalidateRect(m_hwnd, &rcPrev, FALSE);
+            }
         } else {
             KillTimer(m_hwnd, IDT_LED_DYNAMIC);
         }
@@ -2634,7 +2731,6 @@ void UI::UpdateSliderAnimations() {
             s->currentPos = s->targetPos;
             s->isAnimating = false;
         } else {
-            // High refresh rate 60 FPS exponential ease-out
             s->currentPos += diff * 0.28f;
             anyAnimating = true;
         }
@@ -2648,20 +2744,13 @@ void UI::UpdateSliderAnimations() {
         } else if (s->hwnd == m_sliderGpu && m_lblGpuWatts) {
             m_currentGpuWatts = intVal;
             SetWindowTextW(m_lblGpuWatts, (std::to_wstring(intVal) + L" W").c_str());
-        } else if (s->hwnd == m_sliderFan && m_lblFanStatus) {
-            m_currentFanPercent = intVal;
-            std::wstring desc = (intVal == 0) ? L"Speed: 0% (Silent)" :
-                                (intVal <= 50) ? (L"Speed: " + std::to_wstring(intVal) + L"% (Balanced)") :
-                                (intVal <= 80) ? (L"Speed: " + std::to_wstring(intVal) + L"% (Cool)") :
-                                (L"Speed: " + std::to_wstring(intVal) + L"% (Full Speed)");
-            SetWindowTextW(m_lblFanStatus, desc.c_str());
         } else if (s->hwnd == m_sliderLedBrightness && m_lblLedBrightness) {
             m_currentLedBrightness = intVal;
             SetWindowTextW(m_lblLedBrightness, (L"Brightness: " + std::to_wstring(intVal) + L"%").c_str());
         } else if (s->hwnd == m_sliderLedSpeed && m_lblLedSpeed) {
             m_currentLedSpeed = intVal;
-            std::wstring spdDesc = (intVal <= 3) ? L" (Slow)" : (intVal <= 7) ? L" (Medium)" : L" (Fast)";
-            SetWindowTextW(m_lblLedSpeed, (L"Speed: " + std::to_wstring(intVal) + spdDesc).c_str());
+            std::wstring spdDesc = (intVal <= 3) ? L" (Slow)" : (intVal <= 7) ? L" (Med)" : L" (Fast)";
+            SetWindowTextW(m_lblLedSpeed, (L"Tempo: " + std::to_wstring(intVal) + spdDesc).c_str());
         } else if (s->hwnd == m_sliderCpuMin && m_lblCpuMinVal) {
             SetWindowTextW(m_lblCpuMinVal, (std::to_wstring(intVal) + L"%").c_str());
         } else if (s->hwnd == m_sliderCpuMax && m_lblCpuMaxVal) {
@@ -2673,7 +2762,18 @@ void UI::UpdateSliderAnimations() {
 
     if (!anyAnimating) {
         KillTimer(m_hwnd, IDT_SLIDER_ANIM);
+        UpdateApplyButtonState();
     }
+}
+
+void UI::UpdateApplyButtonState() {
+    if (!m_btnApply) return;
+    bool isDirty = (m_currentCpuWatts != m_appliedCpuWatts || m_currentGpuWatts != m_appliedGpuWatts);
+    std::wstring label = isDirty ?
+        (L"Apply Power Limits (" + std::to_wstring(m_currentCpuWatts) + L"W / " + std::to_wstring(m_currentGpuWatts) + L"W)") :
+        (L"Limits Active \u2713  (" + std::to_wstring(m_appliedCpuWatts) + L"W CPU \u00B7 " + std::to_wstring(m_appliedGpuWatts) + L"W GPU)");
+    SetWindowTextW(m_btnApply, label.c_str());
+    InvalidateRect(m_btnApply, nullptr, FALSE);
 }
 
 void UI::OnCommand(WPARAM wParam, LPARAM /*lParam*/) {
@@ -2737,10 +2837,28 @@ void UI::OnCommand(WPARAM wParam, LPARAM /*lParam*/) {
             break;
         case IDC_COMBO_REFRESH:
             if (code == CBN_SELCHANGE) {
+                InvalidateRect(m_comboRefreshRate, nullptr, FALSE);
                 int sel = static_cast<int>(SendMessage(m_comboRefreshRate, CB_GETCURSEL, 0, 0));
                 OnRefreshRateManualChange(sel);
+            } else if (code == CBN_DROPDOWN || code == CBN_CLOSEUP) {
+                InvalidateRect(m_comboRefreshRate, nullptr, FALSE);
             }
             break;
+        case IDC_COMBO_LED_ZONE:
+        case IDC_COMBO_LED_MODE:
+        case IDC_COMBO_LED_COLOR: {
+            HWND hCmb = (id == IDC_COMBO_LED_ZONE) ? m_comboLedZone :
+                        ((id == IDC_COMBO_LED_MODE) ? m_comboLedMode : m_comboLedColor);
+            if (hCmb) InvalidateRect(hCmb, nullptr, FALSE);
+            if (code == CBN_SELCHANGE) {
+                if (id == IDC_COMBO_LED_COLOR && SendMessage(m_comboLedColor, CB_GETCURSEL, 0, 0) == 8) {
+                    OnLedPickColor();
+                } else {
+                    OnLedApply();
+                }
+            }
+            break;
+        }
         case IDC_CHK_AUTO_LED:
             if (code == BN_CLICKED) {
                 bool checked = (SendMessage(m_chkAutoLed, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -2774,6 +2892,11 @@ void UI::OnCommand(WPARAM wParam, LPARAM /*lParam*/) {
         case IDC_BTN_COMPACT:
             ToggleCompactMode();
             break;
+        case IDC_BTN_PIN:
+            ToggleAlwaysOnTop();
+            if (m_btnPin) InvalidateRect(m_btnPin, nullptr, FALSE);
+            SaveSettings();
+            break;
         case IDC_BTN_THEME_CYCLE:
             CycleNextTheme();
             break;
@@ -2790,18 +2913,21 @@ void UI::OnCommand(WPARAM wParam, LPARAM /*lParam*/) {
             OnGpuModeChange(GpuMode::DiscreteOnly);
             break;
         case IDC_COMBO_POWERMODE:
+            if (m_comboPowerMode) InvalidateRect(m_comboPowerMode, nullptr, FALSE);
             if (code == CBN_SELCHANGE) {
                 int sel = static_cast<int>(SendMessage(m_comboPowerMode, CB_GETCURSEL, 0, 0));
                 OnPowerModeChange(sel);
             }
             break;
         case IDC_COMBO_SLEEP:
+            if (m_comboSleep) InvalidateRect(m_comboSleep, nullptr, FALSE);
             if (code == CBN_SELCHANGE) {
                 int sel = static_cast<int>(SendMessage(m_comboSleep, CB_GETCURSEL, 0, 0));
                 OnSleepTimeoutChange(sel);
             }
             break;
         case IDC_COMBO_DISPLAY:
+            if (m_comboDisplayTimeout) InvalidateRect(m_comboDisplayTimeout, nullptr, FALSE);
             if (code == CBN_SELCHANGE) {
                 int sel = static_cast<int>(SendMessage(m_comboDisplayTimeout, CB_GETCURSEL, 0, 0));
                 OnDisplayTimeoutChange(sel);
@@ -2814,98 +2940,42 @@ void UI::OnCommand(WPARAM wParam, LPARAM /*lParam*/) {
         case IDC_BTN_THEME_4:
             OnThemeSwatchClick(id - IDC_BTN_THEME_0);
             break;
-        case IDC_TRAY_THEME_CYBERPUNK:
-            ApplyTheme(Theme::ThemeId::Cyberpunk);
-            break;
-        case IDC_TRAY_THEME_STEALTH:
-            ApplyTheme(Theme::ThemeId::Stealth);
-            break;
-        case IDC_TRAY_THEME_SPECTRUM:
-            ApplyTheme(Theme::ThemeId::Spectrum);
-            break;
-        case IDC_TRAY_THEME_PHOSPHOR:
-            ApplyTheme(Theme::ThemeId::Phosphor);
-            break;
-        case IDC_TRAY_THEME_SOLARIZED:
-            ApplyTheme(Theme::ThemeId::Solarized);
-            break;
-        case IDC_TRAY_THEME_LEGACY:
-            ApplyTheme(Theme::ThemeId::Legacy);
-            break;
+        case IDC_TRAY_THEME_CYBERPUNK: ApplyTheme(Theme::ThemeId::Cyberpunk); break;
+        case IDC_TRAY_THEME_STEALTH:   ApplyTheme(Theme::ThemeId::Stealth);   break;
+        case IDC_TRAY_THEME_SPECTRUM:  ApplyTheme(Theme::ThemeId::Spectrum);  break;
+        case IDC_TRAY_THEME_PHOSPHOR:  ApplyTheme(Theme::ThemeId::Phosphor);  break;
+        case IDC_TRAY_THEME_SOLARIZED: ApplyTheme(Theme::ThemeId::Solarized); break;
+        case IDC_TRAY_THEME_LEGACY:    ApplyTheme(Theme::ThemeId::Legacy);    break;
         case IDC_TRAY_SHOW:
             ShowWindow(m_hwnd, SW_RESTORE);
             SetForegroundWindow(m_hwnd);
+            if (m_monitor) m_monitor->SetUiVisible(true);
             break;
         case IDC_TRAY_EXIT:
             DestroyWindow(m_hwnd);
             break;
-        case IDC_TRAY_PROFILE_BATTERY:
-            OnProfileToggle(false);
-            break;
-        case IDC_TRAY_PROFILE_PERF:
-            OnProfileToggle(true);
-            break;
-        case IDC_TRAY_FAN_SILENT:
-            OnFanPreset(FanPreset::Silent);
-            break;
-        case IDC_TRAY_FAN_BALANCED:
-            OnFanPreset(FanPreset::Balanced);
-            break;
-        case IDC_TRAY_FAN_COOL:
-            OnFanPreset(FanPreset::Cool);
-            break;
-        case IDC_TRAY_FAN_MAX:
-            OnFanPreset(FanPreset::Max);
-            break;
-        case IDC_TRAY_LEDS_OFF:
-            OnLedOff();
-            break;
-        case IDC_TRAY_WIDGET_COMPACT:
-            ToggleCompactMode();
-            break;
-        case IDC_TRAY_WIDGET_ALWAYS_ON_TOP:
-            ToggleAlwaysOnTop();
-            break;
+        case IDC_TRAY_PROFILE_BATTERY: OnProfileToggle(false); break;
+        case IDC_TRAY_PROFILE_PERF:    OnProfileToggle(true);  break;
+        case IDC_TRAY_FAN_SILENT:      OnFanPreset(FanPreset::Silent);   break;
+        case IDC_TRAY_FAN_BALANCED:    OnFanPreset(FanPreset::Balanced); break;
+        case IDC_TRAY_FAN_COOL:        OnFanPreset(FanPreset::Cool);     break;
+        case IDC_TRAY_FAN_MAX:         OnFanPreset(FanPreset::Max);      break;
+        case IDC_TRAY_LEDS_OFF:        OnLedOff(); break;
+        case IDC_TRAY_WIDGET_COMPACT:  ToggleCompactMode(); break;
+        case IDC_TRAY_WIDGET_ALWAYS_ON_TOP: ToggleAlwaysOnTop(); break;
     }
 }
 
 void UI::ApplyTheme(Theme::ThemeId id) {
     Theme::SetTheme(m_hwnd, id);
-
-    // Refresh cached fonts from theme engine
-    m_fontTitle = Theme::Font(Theme::FontSizeRole::Title);
-    m_fontSemi = Theme::Font(Theme::FontSizeRole::Subheader);
-    m_fontNormal = Theme::Font(Theme::FontSizeRole::Body);
-    m_fontSmall = Theme::Font(Theme::FontSizeRole::Small);
-    m_fontMonospace = Theme::Font(Theme::FontSizeRole::Mono);
-    m_fontLarge = Theme::Font(Theme::FontSizeRole::Metric);
-
-    // Update child control fonts
-    if (m_chkAutoPower) SetControlFont(m_chkAutoPower, m_fontNormal);
-    if (m_chkStartup) SetControlFont(m_chkStartup, m_fontNormal);
-    if (m_lblCpuTitle) SetControlFont(m_lblCpuTitle, m_fontNormal);
-    if (m_lblCpuWatts) SetControlFont(m_lblCpuWatts, m_fontNormal);
-    if (m_lblGpuTitle) SetControlFont(m_lblGpuTitle, m_fontNormal);
-    if (m_lblGpuWatts) SetControlFont(m_lblGpuWatts, m_fontNormal);
-    if (m_chkAutoRefresh) SetControlFont(m_chkAutoRefresh, m_fontNormal);
-    if (m_comboRefreshRate) SetControlFont(m_comboRefreshRate, m_fontNormal);
-    if (m_comboLedZone) SetControlFont(m_comboLedZone, m_fontNormal);
-    if (m_comboLedMode) SetControlFont(m_comboLedMode, m_fontNormal);
-    if (m_comboLedColor) SetControlFont(m_comboLedColor, m_fontNormal);
-    if (m_chkAutoFan) SetControlFont(m_chkAutoFan, m_fontNormal);
-    if (m_chkAutoLed) SetControlFont(m_chkAutoLed, m_fontNormal);
-    if (m_lblLedBrightness) SetControlFont(m_lblLedBrightness, m_fontNormal);
-    if (m_lblLedSpeed) SetControlFont(m_lblLedSpeed, m_fontNormal);
-
+    RefreshFonts();
     SaveSettings();
-
-    // Redraw window and all children completely
     RedrawWindow(m_hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
 void UI::CycleNextTheme() {
     int cur = static_cast<int>(Theme::Current());
-    int next = (cur + 1) % 6;
+    int next = (cur + 1) % 5; // Cycle through the 5 primary themes
     ApplyTheme(static_cast<Theme::ThemeId>(next));
 }
 
@@ -2923,72 +2993,72 @@ bool UI::OnNotify(WPARAM /*wParam*/, LPARAM lParam, LRESULT* pResult) {
             LPNMCUSTOMDRAW lpnmcd = reinterpret_cast<LPNMCUSTOMDRAW>(lParam);
             if (lpnmcd->dwDrawStage == CDDS_PREPAINT) {
                 const auto& tokens = Theme::Tokens();
-                COLORREF accentColor = tokens.accentCpu;
+                COLORREF accentColor = tokens.accentPrimary;
                 if (hCtl == m_sliderCpu) accentColor = tokens.accentCpu;
                 else if (hCtl == m_sliderGpu) accentColor = tokens.accentGpu;
-                else if (hCtl == m_sliderFan) accentColor = tokens.accentFan;
-                else if (hCtl == m_sliderLedBrightness) accentColor = tokens.accentLed;
-                else if (hCtl == m_sliderLedSpeed) accentColor = tokens.accentInfo;
-                else if (hCtl == m_sliderCpuMin || hCtl == m_sliderCpuMax) accentColor = tokens.accentPrimary;
+                else if (hCtl == m_sliderLedBrightness || hCtl == m_sliderLedSpeed) accentColor = tokens.accentLed;
 
                 RECT rcClient;
                 GetClientRect(hCtl, &rcClient);
                 int w = rcClient.right - rcClient.left;
                 int h = rcClient.bottom - rcClient.top;
+                if (w <= 0 || h <= 0) return false;
 
                 HDC hdc = lpnmcd->hdc;
                 HDC memDC = CreateCompatibleDC(hdc);
                 HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
                 HGDIOBJ oldBmp = SelectObject(memDC, memBmp);
 
-                // 1. Fill entire trackbar background with card background — erases all ghost thumbs & artifacts!
                 FillRect(memDC, &rcClient, Theme::Brush(tokens.bgCard));
 
-                // 2. Query range and position
-                int pos = static_cast<int>(SendMessage(hCtl, TBM_GETPOS, 0, 0));
+                int pos    = static_cast<int>(SendMessage(hCtl, TBM_GETPOS, 0, 0));
                 int minVal = static_cast<int>(SendMessage(hCtl, TBM_GETRANGEMIN, 0, 0));
                 int maxVal = static_cast<int>(SendMessage(hCtl, TBM_GETRANGEMAX, 0, 0));
 
                 SliderAnimState* s = GetSliderAnimState(hCtl);
                 float activePos = (s && s->isAnimating) ? s->currentPos : static_cast<float>(pos);
+                bool isHot = (s && (s->isDragging || s->isHovered || s->isAnimating));
 
-                int marginX = 8;
-                int trackHeight = 4;
+                int marginX = ScaleX(10);
+                int trackH  = (std::max)(4, ScaleY(6));
                 int centerY = h / 2;
-                RECT rcTrack = { marginX, centerY - trackHeight / 2, w - marginX, centerY + (trackHeight + 1) / 2 };
+                RECT rcTrack = { marginX, centerY - trackH / 2, w - marginX, centerY + (trackH + 1) / 2 };
 
-                int trackWidth = rcTrack.right - rcTrack.left;
-                int thumbCenter = rcTrack.left;
-                if (maxVal > minVal) {
-                    thumbCenter = rcTrack.left + static_cast<int>((activePos - minVal) * trackWidth / (maxVal - minVal));
+                int trackW = (std::max)(1, static_cast<int>(rcTrack.right - rcTrack.left));
+                float ratio = (maxVal > minVal) ? ((activePos - minVal) / static_cast<float>(maxVal - minVal)) : 0.0f;
+                ratio = (std::clamp)(ratio, 0.0f, 1.0f);
+                int thumbX = rcTrack.left + static_cast<int>(std::round(ratio * trackW));
+
+                // Antialiased rounded track & active fill
+                ModernTheme::FillRoundedRectAlpha(memDC, rcTrack, trackH / 2, tokens.bgControl, 255, tokens.borderCard, 200, 1.0f);
+                if (thumbX > rcTrack.left + 2) {
+                    RECT rcActive = { rcTrack.left, rcTrack.top, thumbX, rcTrack.bottom };
+                    ModernTheme::FillRoundedRectAlpha(memDC, rcActive, trackH / 2, accentColor, 255, accentColor, 0, 0.0f);
                 }
 
-                // 3. Draw inactive track slot
-                ModernTheme::FillRoundedRect(memDC, rcTrack, 2, tokens.bgControl, tokens.borderCard, 1);
+                // Fluent antialiased circular knob with hover/drag halo
+                {
+                    Gdiplus::Graphics g(memDC);
+                    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
 
-                // 4. Draw active filled track portion
-                if (thumbCenter > rcTrack.left) {
-                    RECT rcActive = rcTrack;
-                    rcActive.right = (std::min)(static_cast<LONG>(thumbCenter), rcTrack.right);
-                    ModernTheme::FillRoundedRect(memDC, rcActive, 2, accentColor, accentColor, 0);
+                    float rOuter = static_cast<float>(isHot ? ScaleX(8) : ScaleX(7));
+                    float cx = static_cast<float>(thumbX);
+                    float cy = static_cast<float>(centerY);
+
+                    if (isHot) {
+                        Gdiplus::SolidBrush halo(Gdiplus::Color(48, GetRValue(accentColor), GetGValue(accentColor), GetBValue(accentColor)));
+                        float hr = rOuter + static_cast<float>(ScaleX(4));
+                        g.FillEllipse(&halo, cx - hr, cy - hr, hr * 2.0f, hr * 2.0f);
+                    }
+
+                    Gdiplus::SolidBrush outerBrush(Gdiplus::Color(255, GetRValue(accentColor), GetGValue(accentColor), GetBValue(accentColor)));
+                    g.FillEllipse(&outerBrush, cx - rOuter, cy - rOuter, rOuter * 2.0f, rOuter * 2.0f);
+
+                    float rInner = rOuter * 0.48f;
+                    Gdiplus::SolidBrush innerBrush(Gdiplus::Color(255, 245, 248, 255));
+                    g.FillEllipse(&innerBrush, cx - rInner, cy - rInner, rInner * 2.0f, rInner * 2.0f);
                 }
-
-                // 5. Draw modern thumb pill (with dynamic sizing on drag/animation)
-                bool isActive = (s && (s->isDragging || s->isAnimating));
-                int halfW = isActive ? 6 : 5;
-                int halfH = isActive ? 10 : 9;
-                RECT rcThumb = { thumbCenter - halfW, centerY - halfH, thumbCenter + halfW, centerY + halfH };
-                if (tokens.glowEnabled || isActive) {
-                    ModernTheme::DrawGlow(memDC, rcThumb, isActive ? 4 : 2, accentColor, 1, isActive ? 60 : 30);
-                }
-                ModernTheme::FillRoundedRect(memDC, rcThumb, 3, tokens.bgCard, accentColor, 2);
-
-                // 6. Draw vertical grip notch
-                HPEN gripPen = Theme::Pen(accentColor, 1);
-                HGDIOBJ oldPen = SelectObject(memDC, gripPen);
-                MoveToEx(memDC, thumbCenter, centerY - (isActive ? 5 : 4), nullptr);
-                LineTo(memDC, thumbCenter, centerY + (isActive ? 6 : 5));
-                SelectObject(memDC, oldPen);
 
                 BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
                 SelectObject(memDC, oldBmp);
@@ -3006,7 +3076,6 @@ bool UI::OnNotify(WPARAM /*wParam*/, LPARAM lParam, LRESULT* pResult) {
 void UI::OnHScroll(WPARAM wParam, LPARAM lParam) {
     HWND hSlider = reinterpret_cast<HWND>(lParam);
     int code = LOWORD(wParam);
-
     int val = static_cast<int>(SendMessage(hSlider, TBM_GETPOS, 0, 0));
 
     SliderAnimState* s = GetSliderAnimState(hSlider);
@@ -3023,52 +3092,50 @@ void UI::OnHScroll(WPARAM wParam, LPARAM lParam) {
         }
     }
 
-    // Live label updates and slider channel repaint on drag
     if (hSlider == m_sliderCpu) {
         m_currentCpuWatts = val;
         SetWindowTextW(m_lblCpuWatts, (std::to_wstring(val) + L" W").c_str());
         InvalidateRect(m_sliderCpu, nullptr, FALSE);
+        UpdateApplyButtonState();
     } else if (hSlider == m_sliderGpu) {
         m_currentGpuWatts = val;
         SetWindowTextW(m_lblGpuWatts, (std::to_wstring(val) + L" W").c_str());
         InvalidateRect(m_sliderGpu, nullptr, FALSE);
+        UpdateApplyButtonState();
     } else if (hSlider == m_sliderFan) {
         m_currentFanPercent = val;
         InvalidateRect(m_sliderFan, nullptr, FALSE);
     } else if (hSlider == m_sliderLedBrightness) {
         m_currentLedBrightness = val;
-        if (m_lblLedBrightness) {
-            SetWindowTextW(m_lblLedBrightness, (L"Brightness: " + std::to_wstring(val) + L"%").c_str());
-        }
+        if (m_lblLedBrightness) SetWindowTextW(m_lblLedBrightness, (L"Brightness: " + std::to_wstring(val) + L"%").c_str());
         InvalidateRect(m_sliderLedBrightness, nullptr, FALSE);
     } else if (hSlider == m_sliderLedSpeed) {
         m_currentLedSpeed = val;
         if (m_lblLedSpeed) {
-            std::wstring spdDesc = (val <= 3) ? L" (Slow)" : (val <= 7) ? L" (Medium)" : L" (Fast)";
-            SetWindowTextW(m_lblLedSpeed, (L"Speed: " + std::to_wstring(val) + spdDesc).c_str());
+            std::wstring spdDesc = (val <= 3) ? L" (Slow)" : (val <= 7) ? L" (Med)" : L" (Fast)";
+            SetWindowTextW(m_lblLedSpeed, (L"Tempo: " + std::to_wstring(val) + spdDesc).c_str());
         }
         InvalidateRect(m_sliderLedSpeed, nullptr, FALSE);
     } else if (hSlider == m_sliderCpuMin) {
-        if (m_lblCpuMinVal) {
-            SetWindowTextW(m_lblCpuMinVal, (std::to_wstring(val) + L"%").c_str());
-        }
+        if (m_lblCpuMinVal) SetWindowTextW(m_lblCpuMinVal, (std::to_wstring(val) + L"%").c_str());
         InvalidateRect(m_sliderCpuMin, nullptr, FALSE);
     } else if (hSlider == m_sliderCpuMax) {
-        if (m_lblCpuMaxVal) {
-            SetWindowTextW(m_lblCpuMaxVal, (std::to_wstring(val) + L"%").c_str());
-        }
+        if (m_lblCpuMaxVal) SetWindowTextW(m_lblCpuMaxVal, (std::to_wstring(val) + L"%").c_str());
         InvalidateRect(m_sliderCpuMax, nullptr, FALSE);
     }
 
-    // B-07: Apply heavy hardware limits on TB_THUMBPOSITION/TB_ENDTRACK only (debounce continuous drag)
     if (code != TB_THUMBPOSITION && code != TB_ENDTRACK) {
         return;
     }
 
     if (hSlider == m_sliderCpu) {
         ApplyCpuPowerSettings(val);
+        SaveSettings();
     } else if (hSlider == m_sliderGpu) {
         ApplyGpuPowerSettings(val);
+        SaveSettings();
+    } else if (hSlider == m_sliderLedBrightness || hSlider == m_sliderLedSpeed) {
+        OnLedApply();
     } else if (hSlider == m_sliderFan) {
         OnFanSliderChange(val);
     } else if (hSlider == m_sliderCpuMin) {
@@ -3088,29 +3155,25 @@ void UI::OnVScroll(WPARAM wParam, LPARAM /*lParam*/) {
     int newScroll = m_scrollY;
 
     switch (code) {
-        case SB_LINEUP: newScroll -= 30; break;
-        case SB_LINEDOWN: newScroll += 30; break;
-        case SB_PAGEUP: newScroll -= clientH; break;
+        case SB_LINEUP:   newScroll -= ScaleY(36); break;
+        case SB_LINEDOWN: newScroll += ScaleY(36); break;
+        case SB_PAGEUP:   newScroll -= clientH; break;
         case SB_PAGEDOWN: newScroll += clientH; break;
         case SB_THUMBTRACK:
         case SB_THUMBPOSITION: {
             SCROLLINFO si{};
             si.cbSize = sizeof(si);
             si.fMask = SIF_TRACKPOS;
-            if (GetScrollInfo(m_hwnd, SB_VERT, &si)) {
-                newScroll = si.nTrackPos;
-            } else {
-                newScroll = pos;
-            }
+            newScroll = GetScrollInfo(m_hwnd, SB_VERT, &si) ? si.nTrackPos : pos;
             break;
         }
     }
-    newScroll = (std::max)(0, (std::min)(newScroll, maxScroll));
+    newScroll = (std::clamp)(newScroll, 0, maxScroll);
     if (newScroll != m_scrollY) {
         m_scrollY = newScroll;
         SetScrollPos(m_hwnd, SB_VERT, m_scrollY, TRUE);
         LayoutControls();
-        InvalidateRect(m_hwnd, nullptr, TRUE);
+        InvalidateRect(m_hwnd, nullptr, FALSE);
     }
 }
 
@@ -3121,15 +3184,14 @@ void UI::OnMouseWheel(short zDelta) {
     int maxScroll = (std::max)(0, m_contentHeight - clientH);
     if (maxScroll <= 0) return;
 
-    int scrollAmount = (zDelta / WHEEL_DELTA) * 60;
-    int newScroll = m_scrollY - scrollAmount;
-    newScroll = (std::max)(0, (std::min)(newScroll, maxScroll));
+    int scrollAmount = (zDelta / WHEEL_DELTA) * ScaleY(60);
+    int newScroll = (std::clamp)(m_scrollY - scrollAmount, 0, maxScroll);
 
     if (newScroll != m_scrollY) {
         m_scrollY = newScroll;
         SetScrollPos(m_hwnd, SB_VERT, m_scrollY, TRUE);
         LayoutControls();
-        InvalidateRect(m_hwnd, nullptr, TRUE);
+        InvalidateRect(m_hwnd, nullptr, FALSE);
     }
 }
 
@@ -3144,49 +3206,50 @@ void UI::OnProfileChanged(ProfileType type) {
     if (m_powerMgr) {
         const ProfileSettings& profile = m_isPerformanceMode ?
             m_powerMgr->GetPerformanceProfile() : m_powerMgr->GetBatteryProfile();
-        UpdateSlidersFromProfile(profile);
-        UpdateRefreshRateControls(profile);
-        UpdateWindowsPowerControls(profile);
 
         ApplyCpuPowerSettings(profile.cpuPl1Watts);
         ApplyGpuPowerSettings(profile.gpuPowerLimitMw / 1000);
-        OnFanPreset(m_isPerformanceMode ? FanPreset::Cool : FanPreset::Silent);
+
+        // Respect AutoFan mode & choose sensible acoustic defaults (Cool 0xA1 unlocks 135W quietly without 100% G-Mode scream!)
+        bool autoFan = (m_fanMgr && m_fanMgr->IsAutoMode());
+        FanPreset targetPreset = m_isPerformanceMode ? FanPreset::Cool : FanPreset::Silent;
+        m_activeFanPreset = targetPreset;
+        if (m_fanMgr) {
+            m_fanMgr->ApplyPreset(targetPreset);
+            m_fanMgr->EnableAutoMode(autoFan);
+        }
+        if (m_chkAutoFan) {
+            SendMessage(m_chkAutoFan, BM_SETCHECK, autoFan ? BST_CHECKED : BST_UNCHECKED, 0);
+        }
+        if (m_lblFanStatus) {
+            SetWindowTextW(m_lblFanStatus, m_isPerformanceMode ? L"Performance Curve (135W TGP)" : L"Silent Eco Curve");
+        }
+
+        UpdateSlidersFromProfile(profile);
+        UpdateRefreshRateControls(profile);
+        UpdateWindowsPowerControls(profile);
     }
 
-    if (m_btnProfileToggle) {
-        InvalidateRect(m_btnProfileToggle, nullptr, FALSE);
+    if (m_autoLedEnabled && m_ledMgr) {
+        if (m_isPerformanceMode) m_ledMgr->ApplyPerformanceMode();
+        else m_ledMgr->ApplyBatteryMode();
     }
+
+    if (m_btnProfileToggle) InvalidateRect(m_btnProfileToggle, nullptr, FALSE);
+    if (m_btnFanSilent)     InvalidateRect(m_btnFanSilent, nullptr, FALSE);
+    if (m_btnFanBalanced)   InvalidateRect(m_btnFanBalanced, nullptr, FALSE);
+    if (m_btnFanCool)       InvalidateRect(m_btnFanCool, nullptr, FALSE);
+    if (m_btnFanMax)        InvalidateRect(m_btnFanMax, nullptr, FALSE);
     InvalidateRect(m_hwnd, nullptr, FALSE);
 }
 
 void UI::OnProfileToggle(bool isPerformance) {
     m_isPerformanceMode = isPerformance;
     if (m_powerMgr) {
+        // ApplyProfile invokes the profile-changed callback which delegates to OnProfileChanged once!
         m_powerMgr->ApplyProfile(isPerformance ? ProfileType::Performance : ProfileType::Battery);
     }
-    if (m_autoLedEnabled && m_ledMgr) {
-        if (isPerformance) {
-            m_ledMgr->ApplyPerformanceMode();
-        } else {
-            m_ledMgr->ApplyBatteryMode();
-        }
-    }
-    if (m_powerMgr) {
-        const ProfileSettings& profile = isPerformance ?
-            m_powerMgr->GetPerformanceProfile() : m_powerMgr->GetBatteryProfile();
-        UpdateSlidersFromProfile(profile);
-        UpdateRefreshRateControls(profile);
-        UpdateWindowsPowerControls(profile);
-
-        // Enforce hardware power & thermal limits immediately on profile switch
-        ApplyCpuPowerSettings(profile.cpuPl1Watts);
-        ApplyGpuPowerSettings(profile.gpuPowerLimitMw / 1000);
-        OnFanPreset(isPerformance ? FanPreset::Cool : FanPreset::Silent);
-    }
-    if (m_btnProfileToggle) {
-        InvalidateRect(m_btnProfileToggle, nullptr, FALSE);
-    }
-    InvalidateRect(m_hwnd, nullptr, FALSE);
+    SaveSettings();
 }
 
 void UI::OnCpuSliderChange(int value) {
@@ -3207,45 +3270,20 @@ void UI::ApplyCpuPowerSettings(int cpuWatts) {
     int minCpuPct = 5;
     int maxCpuPct = 25;
     BoostPolicy boost = BoostPolicy::Disabled;
-    int epp = 4; // 0=Performance, 1=Balanced Perf, 2=Balanced, 3=Balanced Power, 4=Power Saver
+    int epp = 4;
     CoolingPolicy cooling = CoolingPolicy::Passive;
-    int maxFreqMhz = 1200;
+    int maxFreqMhz = 1200; // 0 = Uncapped in Windows power scheme!
 
     if (cpuWatts <= 18) {
-        minCpuPct = 5;
-        maxCpuPct = 25;
-        boost = BoostPolicy::Disabled;
-        epp = 4;
-        cooling = CoolingPolicy::Passive;
-        maxFreqMhz = 1200;
+        minCpuPct = 5;  maxCpuPct = 25;  boost = BoostPolicy::Disabled;   epp = 4; cooling = CoolingPolicy::Passive; maxFreqMhz = 1200;
     } else if (cpuWatts <= 28) {
-        minCpuPct = 5;
-        maxCpuPct = 40;
-        boost = BoostPolicy::Disabled;
-        epp = 3;
-        cooling = CoolingPolicy::Passive;
-        maxFreqMhz = 1600;
+        minCpuPct = 5;  maxCpuPct = 45;  boost = BoostPolicy::Disabled;   epp = 3; cooling = CoolingPolicy::Passive; maxFreqMhz = 1800;
     } else if (cpuWatts <= 45) {
-        minCpuPct = 5;
-        maxCpuPct = 70;
-        boost = BoostPolicy::Enabled;
-        epp = 2;
-        cooling = CoolingPolicy::Active;
-        maxFreqMhz = 2600;
+        minCpuPct = 5;  maxCpuPct = 75;  boost = BoostPolicy::Enabled;    epp = 2; cooling = CoolingPolicy::Active;  maxFreqMhz = 2800;
     } else if (cpuWatts <= 65) {
-        minCpuPct = 10;
-        maxCpuPct = 95;
-        boost = BoostPolicy::Enabled;
-        epp = 1;
-        cooling = CoolingPolicy::Active;
-        maxFreqMhz = 3800;
+        minCpuPct = 10; maxCpuPct = 95;  boost = BoostPolicy::Enabled;    epp = 1; cooling = CoolingPolicy::Active;  maxFreqMhz = 3800;
     } else {
-        minCpuPct = 20;
-        maxCpuPct = 100;
-        boost = BoostPolicy::Aggressive;
-        epp = 0; // Maximum Performance
-        cooling = CoolingPolicy::Active;
-        maxFreqMhz = 0; // Uncapped
+        minCpuPct = 20; maxCpuPct = 100; boost = BoostPolicy::Aggressive; epp = 0; cooling = CoolingPolicy::Active;  maxFreqMhz = 0;
     }
 
     m_winPowerMgr->SetProcessorMinState(minCpuPct, minCpuPct);
@@ -3253,9 +3291,8 @@ void UI::ApplyCpuPowerSettings(int cpuWatts) {
     m_winPowerMgr->SetProcessorBoostPolicy(boost, boost);
     m_winPowerMgr->SetProcessorEnergyPerfPreference(epp, epp);
     m_winPowerMgr->SetSystemCoolingPolicy(cooling, cooling);
-    if (maxFreqMhz > 0) {
-        m_winPowerMgr->SetProcessorMaxFrequency(maxFreqMhz, maxFreqMhz);
-    }
+    // CRITICAL FIX: Always write maxFreqMhz (including 0 = Uncapped) so dragging back >65W removes any prior <=3.8GHz cap!
+    m_winPowerMgr->SetProcessorMaxFrequency(maxFreqMhz, maxFreqMhz);
     m_winPowerMgr->CommitActiveScheme();
 
     if (m_powerMgr) {
@@ -3266,7 +3303,11 @@ void UI::ApplyCpuPowerSettings(int cpuWatts) {
         profile.cpuMaxStatePercent = maxCpuPct;
         profile.boostPolicy = boost;
         profile.coolingPolicy = cooling;
+        UpdateWindowsPowerControls(profile);
     }
+
+    m_appliedCpuWatts = cpuWatts;
+    UpdateApplyButtonState();
 }
 
 void UI::ApplyGpuPowerSettings(int gpuWatts) {
@@ -3280,27 +3321,28 @@ void UI::ApplyGpuPowerSettings(int gpuWatts) {
         m_gpuMgr->SetPowerLimitMw(gpuWatts * 1000);
     }
 
-    // Direct Alienware BIOS Embedded Controller power uncap:
-    // On Alienware laptops, GPU wattage is strictly governed by Dell thermal profiles:
-    // 0xA0 (Balanced) caps TGP to 65W-80W in games.
-    // 0xA1 (Performance) unlocks TGP to 115W-135W.
-    // 0xAB + GameShift unlocks maximum 140W TGP.
+    // Alienware BIOS EC Power Uncap:
+    // 0xA3 = Quiet (55W), 0xA0 = Balanced (65-80W), 0xA1 = Performance (115-135W full TGP without 100% fan scream!).
+    // Reserve 0xAB + GameShift 100% fans ONLY when user explicitly selects FanPreset::Max (G-Mode)!
     if (m_fanMgr) {
-        if (gpuWatts <= 55) {
-            m_fanMgr->SetAwccThermalProfile(0xA3); // Quiet / Silent (55W)
+        if (m_activeFanPreset == FanPreset::Max) {
+            m_fanMgr->SetAwccThermalProfile(0xA1);
+            m_fanMgr->SetAwccThermalProfile(0xAB);
+            m_fanMgr->SetGameShift(true);
+        } else if (gpuWatts <= 55) {
             m_fanMgr->SetGameShift(false);
+            m_fanMgr->SetAwccThermalProfile(0xA3);
         } else if (gpuWatts <= 90) {
-            m_fanMgr->SetAwccThermalProfile(0xA0); // Balanced (65W-80W)
             m_fanMgr->SetGameShift(false);
-        } else if (gpuWatts < 130) {
-            m_fanMgr->SetAwccThermalProfile(0xA1); // Performance (Uncaps to 115W-135W!)
-            m_fanMgr->SetGameShift(false);
+            m_fanMgr->SetAwccThermalProfile(0xA0);
         } else {
-            m_fanMgr->SetAwccThermalProfile(0xA1); // Performance
-            m_fanMgr->SetAwccThermalProfile(0xAB); // Full Speed / G-Mode
-            m_fanMgr->SetGameShift(true);          // Engage GameShift for maximum 140W TGP!
+            m_fanMgr->SetGameShift(false);
+            m_fanMgr->SetAwccThermalProfile(0xA1);
         }
     }
+
+    m_appliedGpuWatts = gpuWatts;
+    UpdateApplyButtonState();
 }
 
 void UI::OnRefreshRateAutoChange(bool checked) {
@@ -3308,8 +3350,8 @@ void UI::OnRefreshRateAutoChange(bool checked) {
         m_powerMgr->GetBatteryProfileMutable().autoRefreshRate = checked;
         m_powerMgr->GetPerformanceProfileMutable().autoRefreshRate = checked;
     }
-    // B-13: Fix EnableWindow logic - disable combo when auto is checked
     EnableWindow(m_comboRefreshRate, checked ? FALSE : TRUE);
+    InvalidateRect(m_comboRefreshRate, nullptr, FALSE);
 
     if (checked && m_displayMgr && m_powerMgr) {
         bool onAc = m_powerMgr->IsOnAcPower();
@@ -3328,6 +3370,7 @@ void UI::OnRefreshRateAutoChange(bool checked) {
             }
         }
     }
+    if (m_monitor) m_monitor->NotifyDisplayOrPowerChanged();
     SaveSettings();
     InvalidateRect(m_hwnd, nullptr, FALSE);
 }
@@ -3337,43 +3380,67 @@ void UI::OnRefreshRateManualChange(int index) {
         wchar_t text[32];
         SendMessage(m_comboRefreshRate, CB_GETLBTEXT, index, reinterpret_cast<LPARAM>(text));
         int rate = _wtoi(text);
-        if (rate > 0) {
-            bool ok = m_displayMgr->SetRefreshRate(rate);
-            if (ok) {
-                m_cachedMetrics.currentRefreshRateHz = rate;
-
-                if (m_chkAutoRefresh) {
-                    SendMessage(m_chkAutoRefresh, BM_SETCHECK, BST_UNCHECKED, 0);
-                }
-                if (m_powerMgr) {
-                    ProfileSettings& profile = m_isPerformanceMode ?
-                        m_powerMgr->GetPerformanceProfileMutable() : m_powerMgr->GetBatteryProfileMutable();
-                    profile.autoRefreshRate = false;
-                    profile.refreshRateHz = rate;
-                }
-                SaveSettings();
-                InvalidateRect(m_hwnd, nullptr, FALSE);
+        if (rate > 0 && m_displayMgr->SetRefreshRate(rate)) {
+            m_cachedMetrics.currentRefreshRateHz = rate;
+            if (m_chkAutoRefresh) {
+                SendMessage(m_chkAutoRefresh, BM_SETCHECK, BST_UNCHECKED, 0);
+                InvalidateRect(m_chkAutoRefresh, nullptr, FALSE);
             }
+            if (m_powerMgr) {
+                ProfileSettings& profile = m_isPerformanceMode ?
+                    m_powerMgr->GetPerformanceProfileMutable() : m_powerMgr->GetBatteryProfileMutable();
+                profile.autoRefreshRate = false;
+                profile.refreshRateHz = rate;
+            }
+            if (m_monitor) m_monitor->NotifyDisplayOrPowerChanged();
+            SaveSettings();
+            InvalidateRect(m_hwnd, nullptr, FALSE);
         }
     }
 }
 
+static bool RunHiddenCommand(const std::wstring& cmdLine, DWORD* outExitCode = nullptr) {
+    std::vector<wchar_t> buf(cmdLine.begin(), cmdLine.end());
+    buf.push_back(L'\0');
 
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    WaitForSingleObject(pi.hProcess, 4000);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (outExitCode) *outExitCode = exitCode;
+    return exitCode == 0;
+}
+
+bool UI::IsStartupTaskRegistered() const {
+    DWORD code = 1;
+    return RunHiddenCommand(L"schtasks.exe /Query /TN \"PowerConfigurator\"", &code);
+}
 
 void UI::OnStartupToggle(bool checked) {
-    HKEY hKey;
+    // Clean up legacy HKCU\...\Run entry (Windows silently blocks requireAdministrator binaries in Run key!)
+    HKEY hKey = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &hKey) == ERROR_SUCCESS) {
-        if (checked) {
-            wchar_t exePath[MAX_PATH];
-            GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-            std::wstring cmd = L"\"" + std::wstring(exePath) + L"\" --minimized";
-            RegSetValueExW(hKey, L"PowerConfigurator", 0, REG_SZ,
-                           reinterpret_cast<const BYTE*>(cmd.c_str()),
-                           static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
-        } else {
-            RegDeleteValueW(hKey, L"PowerConfigurator");
-        }
+        RegDeleteValueW(hKey, L"PowerConfigurator");
         RegCloseKey(hKey);
+    }
+
+    if (checked) {
+        wchar_t exePath[MAX_PATH] = { 0 };
+        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        std::wstring cmd = L"schtasks.exe /Create /TN \"PowerConfigurator\" /TR \"\\\"" +
+                           std::wstring(exePath) + L"\\\" --minimized\" /SC ONLOGON /RL HIGHEST /F";
+        RunHiddenCommand(cmd);
+    } else {
+        RunHiddenCommand(L"schtasks.exe /Delete /TN \"PowerConfigurator\" /F");
     }
 }
 
@@ -3383,13 +3450,6 @@ void UI::OnApplySettings() {
 
     ApplyCpuPowerSettings(cpuWatts);
     ApplyGpuPowerSettings(gpuWatts);
-
-    if (m_btnApply) {
-        std::wstring appliedMsg = L"Applied (" + std::to_wstring(cpuWatts) + L"W CPU / " + std::to_wstring(gpuWatts) + L"W GPU)";
-        SetWindowTextW(m_btnApply, appliedMsg.c_str());
-        InvalidateRect(m_btnApply, nullptr, FALSE);
-    }
-
     SaveSettings();
     InvalidateRect(m_hwnd, nullptr, FALSE);
 }
@@ -3407,6 +3467,7 @@ void UI::OnGpuModeChange(GpuMode mode) {
         m_optimusMgr->SetGpuMode(mode);
     }
     UpdateGpuModeDisplay(mode);
+    if (m_monitor) m_monitor->NotifyDisplayOrPowerChanged();
     SaveSettings();
 }
 
@@ -3416,20 +3477,9 @@ void UI::OnFanSliderChange(int value) {
         m_fanMgr->SetFanSpeed(value);
         if (m_chkAutoFan) {
             SendMessage(m_chkAutoFan, BM_SETCHECK, BST_UNCHECKED, 0);
+            InvalidateRect(m_chkAutoFan, nullptr, FALSE);
         }
     }
-    if (m_lblFanStatus) {
-        std::wstring statusText = L"Speed: " + std::to_wstring(value) + L"%";
-        if (value >= 85) statusText += L" (Full Speed / G-Mode)";
-        else if (value >= 60) statusText += L" (Cool)";
-        else if (value >= 35) statusText += L" (Balanced)";
-        else statusText += L" (Silent)";
-        SetWindowTextW(m_lblFanStatus, statusText.c_str());
-    }
-    if (m_btnFanSilent) InvalidateRect(m_btnFanSilent, nullptr, FALSE);
-    if (m_btnFanBalanced) InvalidateRect(m_btnFanBalanced, nullptr, FALSE);
-    if (m_btnFanCool) InvalidateRect(m_btnFanCool, nullptr, FALSE);
-    if (m_btnFanMax) InvalidateRect(m_btnFanMax, nullptr, FALSE);
 }
 
 void UI::OnAutoFanChange(bool checked) {
@@ -3439,43 +3489,39 @@ void UI::OnAutoFanChange(bool checked) {
             FanPreset preset = m_isPerformanceMode ? FanPreset::Balanced : FanPreset::Silent;
             m_activeFanPreset = preset;
             m_fanMgr->ApplyPreset(preset);
-            int speed = m_fanMgr->GetFanSpeed();
-            if (m_sliderFan) {
-                AnimateSliderTo(m_sliderFan, speed);
-            }
-            if (m_lblFanStatus) {
-                SetWindowTextW(m_lblFanStatus, L"Auto Dynamic BIOS Fan Regulation Active");
-            }
+            if (m_lblFanStatus) SetWindowTextW(m_lblFanStatus, L"BIOS Dynamic Thermal Curve");
         }
     }
-    if (m_btnFanSilent) InvalidateRect(m_btnFanSilent, nullptr, FALSE);
+    if (m_btnFanSilent)   InvalidateRect(m_btnFanSilent, nullptr, FALSE);
     if (m_btnFanBalanced) InvalidateRect(m_btnFanBalanced, nullptr, FALSE);
-    if (m_btnFanCool) InvalidateRect(m_btnFanCool, nullptr, FALSE);
-    if (m_btnFanMax) InvalidateRect(m_btnFanMax, nullptr, FALSE);
+    if (m_btnFanCool)     InvalidateRect(m_btnFanCool, nullptr, FALSE);
+    if (m_btnFanMax)      InvalidateRect(m_btnFanMax, nullptr, FALSE);
     SaveSettings();
 }
 
 void UI::OnFanPreset(FanPreset preset) {
     m_activeFanPreset = preset;
     if (m_fanMgr) {
-        m_fanMgr->EnableAutoMode(false);
+        bool useAuto = (preset == FanPreset::Balanced || preset == FanPreset::Silent);
+        m_fanMgr->EnableAutoMode(useAuto);
         if (m_chkAutoFan) {
-            SendMessage(m_chkAutoFan, BM_SETCHECK, BST_UNCHECKED, 0);
+            SendMessage(m_chkAutoFan, BM_SETCHECK, useAuto ? BST_CHECKED : BST_UNCHECKED, 0);
+            InvalidateRect(m_chkAutoFan, nullptr, FALSE);
         }
         m_fanMgr->ApplyPreset(preset);
         if (m_lblFanStatus) {
-            std::wstring statusText;
-            if (preset == FanPreset::Silent) statusText = L"Profile: Silent | Low Noise Acoustic Curve";
-            else if (preset == FanPreset::Balanced) statusText = L"Profile: Balanced | Dynamic Load Regulation";
-            else if (preset == FanPreset::Cool) statusText = L"Profile: Cool | Sustained Workload Curve";
-            else if (preset == FanPreset::Max) statusText = L"Profile: Full Speed (G-Mode) | 100% Cooling";
-            SetWindowTextW(m_lblFanStatus, statusText.c_str());
+            const wchar_t* statusText = L"Balanced Dynamic Curve";
+            if (preset == FanPreset::Silent) statusText = L"Quiet Acoustic Curve (55W)";
+            else if (preset == FanPreset::Cool) statusText = L"Performance 0xA1 (135W TGP)";
+            else if (preset == FanPreset::Max) statusText = L"GameShift G-Mode (100% Fans)";
+            SetWindowTextW(m_lblFanStatus, statusText);
         }
     }
-    if (m_btnFanSilent) InvalidateRect(m_btnFanSilent, nullptr, FALSE);
+    if (m_btnFanSilent)   InvalidateRect(m_btnFanSilent, nullptr, FALSE);
     if (m_btnFanBalanced) InvalidateRect(m_btnFanBalanced, nullptr, FALSE);
-    if (m_btnFanCool) InvalidateRect(m_btnFanCool, nullptr, FALSE);
-    if (m_btnFanMax) InvalidateRect(m_btnFanMax, nullptr, FALSE);
+    if (m_btnFanCool)     InvalidateRect(m_btnFanCool, nullptr, FALSE);
+    if (m_btnFanMax)      InvalidateRect(m_btnFanMax, nullptr, FALSE);
+    SaveSettings();
     InvalidateRect(m_hwnd, nullptr, FALSE);
 }
 
@@ -3486,101 +3532,44 @@ void UI::OnAutoLedChange(bool checked) {
 
 void UI::OnLedOff() {
     KillTimer(m_hwnd, IDT_LED_DYNAMIC);
-    m_autoLedEnabled = false;
-    if (m_chkAutoLed) {
-        SendMessage(m_chkAutoLed, BM_SETCHECK, BST_UNCHECKED, 0);
-    }
     if (m_ledMgr) {
         m_ledMgr->StopDynamicEffects();
         m_ledMgr->TurnOffAllLeds();
     }
-    if (m_btnApplyLed) {
-        SetWindowTextW(m_btnApplyLed, L"LEDs OFF");
-        InvalidateRect(m_btnApplyLed, nullptr, FALSE);
+    if (m_comboLedMode) {
+        SendMessage(m_comboLedMode, CB_SETCURSEL, 10, 0);
+        InvalidateRect(m_comboLedMode, nullptr, FALSE);
     }
     SaveSettings();
+    InvalidateRect(m_hwnd, nullptr, FALSE);
 }
 
 void UI::OnLedRestore() {
     KillTimer(m_hwnd, IDT_LED_DYNAMIC);
-    if (m_ledMgr) {
-        m_ledMgr->StopDynamicEffects();
-        m_ledMgr->RestoreSavedProfile();
-        m_ledMgr->ApplyPerformanceMode();
-    }
-    if (m_btnApplyLed) {
-        SetWindowTextW(m_btnApplyLed, L"Restored");
-        InvalidateRect(m_btnApplyLed, nullptr, FALSE);
-    }
-    SaveSettings();
+    if (m_comboLedZone)  { SendMessage(m_comboLedZone, CB_SETCURSEL, 0, 0);  InvalidateRect(m_comboLedZone, nullptr, FALSE); }
+    if (m_comboLedMode)  { SendMessage(m_comboLedMode, CB_SETCURSEL, 0, 0);  InvalidateRect(m_comboLedMode, nullptr, FALSE); }
+    if (m_comboLedColor) { SendMessage(m_comboLedColor, CB_SETCURSEL, 0, 0); InvalidateRect(m_comboLedColor, nullptr, FALSE); }
+    OnLedApply();
 }
 
 void UI::OnLedOn() {
-    if (m_ledMgr) {
-        int colorIdx = (m_comboLedColor) ? static_cast<int>(SendMessage(m_comboLedColor, CB_GETCURSEL, 0, 0)) : 0;
-        LedColor col(0, 180, 255);
-        switch (colorIdx) {
-            case 0: col = LedColor(0, 180, 255); break; // Alien Cyan
-            case 1: col = LedColor(0, 64, 255); break;  // Deep Blue
-            case 2: col = LedColor(255, 0, 51); break;  // Neon Red
-            case 3: col = LedColor(0, 255, 102); break; // Emerald Green
-            case 4: col = LedColor(255, 0, 128); break; // Cyber Magenta
-            case 5: col = LedColor(255, 204, 0); break; // Solar Yellow
-            case 6: col = LedColor(255, 102, 0); break; // Amber Orange
-            case 7: col = LedColor(255, 255, 255); break; // Pure White
-            case 8: col = LedColor(GetRValue(m_customLedColor), GetGValue(m_customLedColor), GetBValue(m_customLedColor)); break;
-            default: break;
-        }
-        int modeIdx = (m_comboLedMode) ? static_cast<int>(SendMessage(m_comboLedMode, CB_GETCURSEL, 0, 0)) : 0;
-        LedEffect eff = static_cast<LedEffect>(modeIdx >= 0 && modeIdx <= 15 ? modeIdx : 0);
-        if (eff == LedEffect::Off) eff = LedEffect::Static;
-
-        int brightness = (m_sliderLedBrightness) ?
-            static_cast<int>(SendMessage(m_sliderLedBrightness, TBM_GETPOS, 0, 0)) : m_currentLedBrightness;
-        int speed = (m_sliderLedSpeed) ?
-            static_cast<int>(SendMessage(m_sliderLedSpeed, TBM_GETPOS, 0, 0)) : m_currentLedSpeed;
-        if (brightness == 0) {
-            brightness = 100;
-            if (m_sliderLedBrightness) SendMessage(m_sliderLedBrightness, TBM_SETPOS, TRUE, 100);
-            if (m_lblLedBrightness) SetWindowTextW(m_lblLedBrightness, L"Brightness: 100%");
-        }
-
-        m_ledMgr->SetZoneEffect(LightingZone::All, eff, col, LedColor(255, 0, 128), brightness, speed);
-        if (eff >= LedEffect::MusicVisualizer) {
-            SetTimer(m_hwnd, IDT_LED_DYNAMIC, 33, nullptr);
-        } else {
-            KillTimer(m_hwnd, IDT_LED_DYNAMIC);
-        }
+    if (m_comboLedMode && SendMessage(m_comboLedMode, CB_GETCURSEL, 0, 0) == 10) {
+        SendMessage(m_comboLedMode, CB_SETCURSEL, 0, 0);
+        InvalidateRect(m_comboLedMode, nullptr, FALSE);
     }
-    if (m_btnApplyLed) {
-        SetWindowTextW(m_btnApplyLed, L"All LEDs ON!");
-        InvalidateRect(m_btnApplyLed, nullptr, FALSE);
+    if (m_sliderLedBrightness && SendMessage(m_sliderLedBrightness, TBM_GETPOS, 0, 0) == 0) {
+        SendMessage(m_sliderLedBrightness, TBM_SETPOS, TRUE, 100);
+        m_currentLedBrightness = 100;
+        if (m_lblLedBrightness) SetWindowTextW(m_lblLedBrightness, L"Brightness: 100%");
+        InvalidateRect(m_sliderLedBrightness, nullptr, FALSE);
     }
-    SaveSettings();
+    OnLedApply();
 }
 
 void UI::OnLedRainbow() {
-    if (m_ledMgr) {
-        int brightness = (m_sliderLedBrightness) ?
-            static_cast<int>(SendMessage(m_sliderLedBrightness, TBM_GETPOS, 0, 0)) : m_currentLedBrightness;
-        int speed = (m_sliderLedSpeed) ?
-            static_cast<int>(SendMessage(m_sliderLedSpeed, TBM_GETPOS, 0, 0)) : m_currentLedSpeed;
-        if (brightness == 0) {
-            brightness = 100;
-            if (m_sliderLedBrightness) SendMessage(m_sliderLedBrightness, TBM_SETPOS, TRUE, 100);
-            if (m_lblLedBrightness) SetWindowTextW(m_lblLedBrightness, L"Brightness: 100%");
-        }
-
-        m_ledMgr->SetZoneEffect(LightingZone::All, LedEffect::Rainbow, LedColor(0, 180, 255), LedColor(255, 0, 128), brightness, speed);
-    }
-    if (m_comboLedMode) {
-        SendMessage(m_comboLedMode, CB_SETCURSEL, static_cast<WPARAM>(LedEffect::Rainbow), 0);
-    }
-    if (m_btnApplyLed) {
-        SetWindowTextW(m_btnApplyLed, L"Rainbow Active!");
-        InvalidateRect(m_btnApplyLed, nullptr, FALSE);
-    }
-    SaveSettings();
+    if (m_comboLedZone) { SendMessage(m_comboLedZone, CB_SETCURSEL, 0, 0); InvalidateRect(m_comboLedZone, nullptr, FALSE); }
+    if (m_comboLedMode) { SendMessage(m_comboLedMode, CB_SETCURSEL, static_cast<WPARAM>(LedEffect::Rainbow), 0); InvalidateRect(m_comboLedMode, nullptr, FALSE); }
+    OnLedApply();
 }
 
 void UI::OnLedPickColor() {
@@ -3600,11 +3589,10 @@ void UI::OnLedPickColor() {
     if (ChooseColorW(&cc)) {
         m_customLedColor = cc.rgbResult;
         if (m_comboLedColor) {
-            SendMessage(m_comboLedColor, CB_SETCURSEL, 8, 0); // "Custom RGB..."
+            SendMessage(m_comboLedColor, CB_SETCURSEL, 8, 0);
+            InvalidateRect(m_comboLedColor, nullptr, FALSE);
         }
-        if (m_btnPickColor) {
-            InvalidateRect(m_btnPickColor, nullptr, FALSE);
-        }
+        if (m_btnPickColor) InvalidateRect(m_btnPickColor, nullptr, FALSE);
         OnLedApply();
     }
 }
@@ -3615,7 +3603,6 @@ void UI::OnLedApply() {
     int zoneIdx = (m_comboLedZone) ? static_cast<int>(SendMessage(m_comboLedZone, CB_GETCURSEL, 0, 0)) : 0;
     LightingZone zone = LightingZone::All;
     switch (zoneIdx) {
-        case 0: zone = LightingZone::All; break;
         case 1: zone = LightingZone::Keyboard; break;
         case 2: zone = LightingZone::Trackpad; break;
         case 3: zone = LightingZone::Logo; break;
@@ -3624,44 +3611,11 @@ void UI::OnLedApply() {
     }
 
     int modeIdx = (m_comboLedMode) ? static_cast<int>(SendMessage(m_comboLedMode, CB_GETCURSEL, 0, 0)) : 0;
-    LedEffect effect = LedEffect::Static;
-    switch (modeIdx) {
-        case 0: effect = LedEffect::Static; break;
-        case 1: effect = LedEffect::Breathing; break;
-        case 2: effect = LedEffect::Rainbow; break;
-        case 3: effect = LedEffect::Wave; break;
-        case 4: effect = LedEffect::Pulse; break;
-        case 5: effect = LedEffect::Morph; break;
-        case 6: effect = LedEffect::Scanner; break;
-        case 7: effect = LedEffect::Laser; break;
-        case 8: effect = LedEffect::NeonWave; break;
-        case 9: effect = LedEffect::Stealth; break;
-        case 10: effect = LedEffect::Off; break;
-        case 11: effect = LedEffect::MusicVisualizer; break;
-        case 12: effect = LedEffect::MusicBeatPulse; break;
-        case 13: effect = LedEffect::MusicWave; break;
-        case 14: effect = LedEffect::AmbientScreen; break;
-        case 15: effect = LedEffect::AmbientMultiZone; break;
-        default: effect = LedEffect::Static; break;
-    }
+    LedEffect effect = (modeIdx >= 0 && modeIdx <= 15) ? static_cast<LedEffect>(modeIdx) : LedEffect::Static;
 
     int colorIdx = (m_comboLedColor) ? static_cast<int>(SendMessage(m_comboLedColor, CB_GETCURSEL, 0, 0)) : 0;
-    LedColor priColor(0, 180, 255);
-    switch (colorIdx) {
-        case 0: priColor = LedColor(0, 180, 255); break; // Alien Cyan
-        case 1: priColor = LedColor(0, 64, 255); break;  // Deep Blue
-        case 2: priColor = LedColor(255, 0, 51); break;  // Neon Red
-        case 3: priColor = LedColor(0, 255, 102); break; // Emerald Green
-        case 4: priColor = LedColor(255, 0, 128); break; // Cyber Magenta
-        case 5: priColor = LedColor(255, 204, 0); break; // Solar Yellow
-        case 6: priColor = LedColor(255, 102, 0); break; // Amber Orange
-        case 7: priColor = LedColor(255, 255, 255); break; // Pure White
-        case 8:
-            priColor = LedColor(GetRValue(m_customLedColor), GetGValue(m_customLedColor), GetBValue(m_customLedColor));
-            break;
-        default: break;
-    }
-
+    COLORREF cRef = GetLedPresetColor(colorIdx);
+    LedColor priColor(GetRValue(cRef), GetGValue(cRef), GetBValue(cRef));
     LedColor secColor(GetRValue(m_customSecColor), GetGValue(m_customSecColor), GetBValue(m_customSecColor));
 
     int brightness = (m_sliderLedBrightness) ?
@@ -3670,13 +3624,11 @@ void UI::OnLedApply() {
         static_cast<int>(SendMessage(m_sliderLedSpeed, TBM_GETPOS, 0, 0)) : m_currentLedSpeed;
 
     if (effect == LedEffect::Off || brightness == 0) {
-        if (zone == LightingZone::All) {
-            m_ledMgr->TurnOffAllLeds();
-        } else {
-            m_ledMgr->TurnOffZone(zone);
-        }
+        if (zone == LightingZone::All) m_ledMgr->TurnOffAllLeds();
+        else m_ledMgr->TurnOffZone(zone);
     } else {
         m_ledMgr->SetZoneEffect(zone, effect, priColor, secColor, brightness, speed);
+        m_ledMgr->SaveCustomProfile(L"Custom", priColor, brightness, effect);
     }
 
     if (effect >= LedEffect::MusicVisualizer) {
@@ -3685,10 +3637,8 @@ void UI::OnLedApply() {
         KillTimer(m_hwnd, IDT_LED_DYNAMIC);
     }
 
-    if (m_btnApplyLed) {
-        SetWindowTextW(m_btnApplyLed, L"Applied!");
-        InvalidateRect(m_btnApplyLed, nullptr, FALSE);
-    }
+    RECT hdrRect = LayoutToClient(m_layout.rHdrLed);
+    InvalidateRect(m_hwnd, &hdrRect, FALSE);
     SaveSettings();
 }
 
@@ -3699,7 +3649,7 @@ void UI::OnLedFetch() {
     auto profiles = m_ledMgr->FetchAlienFxToolsProfiles();
 
     HMENU hMenu = CreatePopupMenu();
-    AppendMenuW(hMenu, MF_STRING | MF_DISABLED, 0, L"-- AlienFX / AWCC Profiles --");
+    AppendMenuW(hMenu, MF_STRING | MF_DISABLED, 0, L"AlienFX / AWCC Presets");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
 
     const UINT baseId = 20000;
@@ -3709,44 +3659,28 @@ void UI::OnLedFetch() {
 
     RECT rcBtn{};
     GetWindowRect(m_btnLedFetch, &rcBtn);
-    POINT pt = { rcBtn.left, rcBtn.bottom };
-
-    int selected = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, m_hwnd, nullptr);
+    int selected = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, rcBtn.left, rcBtn.bottom, 0, m_hwnd, nullptr);
     DestroyMenu(hMenu);
 
     if (selected >= static_cast<int>(baseId) && selected < static_cast<int>(baseId + profiles.size())) {
-        size_t idx = static_cast<size_t>(selected - baseId);
-        const std::wstring& chosen = profiles[idx];
+        const std::wstring& chosen = profiles[static_cast<size_t>(selected - baseId)];
         m_ledMgr->ApplyAlienFxToolsProfile(chosen);
 
-        if (chosen.find(L"Cyan") != std::wstring::npos) {
-            if (m_comboLedColor) SendMessage(m_comboLedColor, CB_SETCURSEL, 0, 0);
-        } else if (chosen.find(L"Night Rider") != std::wstring::npos) {
-            if (m_comboLedColor) SendMessage(m_comboLedColor, CB_SETCURSEL, 2, 0); // Neon Red
-        }
+        if (chosen.find(L"Cyan") != std::wstring::npos && m_comboLedColor) SendMessage(m_comboLedColor, CB_SETCURSEL, 0, 0);
+        else if (chosen.find(L"Night Rider") != std::wstring::npos && m_comboLedColor) SendMessage(m_comboLedColor, CB_SETCURSEL, 2, 0);
 
-        if (chosen.find(L"Static") != std::wstring::npos) {
-            if (m_comboLedMode) SendMessage(m_comboLedMode, CB_SETCURSEL, 0, 0);
-        } else if (chosen.find(L"Breathing") != std::wstring::npos) {
-            if (m_comboLedMode) SendMessage(m_comboLedMode, CB_SETCURSEL, 1, 0);
-        } else if (chosen.find(L"Rainbow Wave") != std::wstring::npos) {
-            if (m_comboLedMode) SendMessage(m_comboLedMode, CB_SETCURSEL, 2, 0);
-        } else if (chosen.find(L"Spectrum") != std::wstring::npos) {
-            if (m_comboLedMode) SendMessage(m_comboLedMode, CB_SETCURSEL, 3, 0);
-        } else if (chosen.find(L"Scanner") != std::wstring::npos) {
-            if (m_comboLedMode) SendMessage(m_comboLedMode, CB_SETCURSEL, 6, 0);
-        } else if (chosen.find(L"Laser") != std::wstring::npos) {
-            if (m_comboLedMode) SendMessage(m_comboLedMode, CB_SETCURSEL, 7, 0);
-        } else if (chosen.find(L"Neon Wave") != std::wstring::npos) {
-            if (m_comboLedMode) SendMessage(m_comboLedMode, CB_SETCURSEL, 8, 0);
-        } else if (chosen.find(L"Stealth") != std::wstring::npos) {
-            if (m_comboLedMode) SendMessage(m_comboLedMode, CB_SETCURSEL, 9, 0);
+        if (m_comboLedMode) {
+            if (chosen.find(L"Static") != std::wstring::npos) SendMessage(m_comboLedMode, CB_SETCURSEL, 0, 0);
+            else if (chosen.find(L"Breathing") != std::wstring::npos) SendMessage(m_comboLedMode, CB_SETCURSEL, 1, 0);
+            else if (chosen.find(L"Rainbow Wave") != std::wstring::npos) SendMessage(m_comboLedMode, CB_SETCURSEL, 2, 0);
+            else if (chosen.find(L"Spectrum") != std::wstring::npos) SendMessage(m_comboLedMode, CB_SETCURSEL, 3, 0);
+            else if (chosen.find(L"Scanner") != std::wstring::npos) SendMessage(m_comboLedMode, CB_SETCURSEL, 6, 0);
+            else if (chosen.find(L"Laser") != std::wstring::npos) SendMessage(m_comboLedMode, CB_SETCURSEL, 7, 0);
+            else if (chosen.find(L"Neon Wave") != std::wstring::npos) SendMessage(m_comboLedMode, CB_SETCURSEL, 8, 0);
+            else if (chosen.find(L"Stealth") != std::wstring::npos) SendMessage(m_comboLedMode, CB_SETCURSEL, 9, 0);
+            InvalidateRect(m_comboLedMode, nullptr, FALSE);
         }
-
-        if (m_btnApplyLed) {
-            SetWindowTextW(m_btnApplyLed, L"Profile Loaded!");
-            InvalidateRect(m_btnApplyLed, nullptr, FALSE);
-        }
+        if (m_comboLedColor) InvalidateRect(m_comboLedColor, nullptr, FALSE);
         SaveSettings();
     }
 }
@@ -3760,8 +3694,14 @@ void UI::UpdateProfileToggle(ProfileType type) {
 
 void UI::UpdateSlidersFromProfile(const ProfileSettings& profile) {
     m_updatingControls = true;
-    m_currentCpuWatts = profile.cpuPl1Watts;
-    m_currentGpuWatts = profile.gpuPowerLimitMw / 1000;
+    int maxGpuW = 135;
+    if (m_sliderGpu) {
+        maxGpuW = static_cast<int>(SendMessage(m_sliderGpu, TBM_GETRANGEMAX, 0, 0));
+    }
+    m_currentCpuWatts = (std::clamp)(profile.cpuPl1Watts, 15, 125);
+    m_currentGpuWatts = (std::clamp)(profile.gpuPowerLimitMw / 1000, 40, maxGpuW);
+    m_appliedCpuWatts = m_currentCpuWatts;
+    m_appliedGpuWatts = m_currentGpuWatts;
 
     if (m_sliderCpu) {
         AnimateSliderTo(m_sliderCpu, m_currentCpuWatts);
@@ -3771,15 +3711,18 @@ void UI::UpdateSlidersFromProfile(const ProfileSettings& profile) {
         AnimateSliderTo(m_sliderGpu, m_currentGpuWatts);
         SetWindowTextW(m_lblGpuWatts, (std::to_wstring(m_currentGpuWatts) + L" W").c_str());
     }
+    UpdateApplyButtonState();
     m_updatingControls = false;
 }
 
 void UI::UpdateRefreshRateControls(const ProfileSettings& profile) {
     if (m_chkAutoRefresh) {
         SendMessage(m_chkAutoRefresh, BM_SETCHECK, profile.autoRefreshRate ? BST_CHECKED : BST_UNCHECKED, 0);
+        InvalidateRect(m_chkAutoRefresh, nullptr, FALSE);
     }
     if (m_comboRefreshRate) {
-        EnableWindow(m_comboRefreshRate, TRUE);
+        // Respect Auto Refresh toggle instead of unconditionally re-enabling!
+        EnableWindow(m_comboRefreshRate, profile.autoRefreshRate ? FALSE : TRUE);
         int count = static_cast<int>(SendMessage(m_comboRefreshRate, CB_GETCOUNT, 0, 0));
         for (int i = 0; i < count; ++i) {
             wchar_t buf[32];
@@ -3789,16 +3732,19 @@ void UI::UpdateRefreshRateControls(const ProfileSettings& profile) {
                 break;
             }
         }
+        InvalidateRect(m_comboRefreshRate, nullptr, FALSE);
     }
 }
 
 void UI::UpdateWindowsPowerControls(const ProfileSettings& profile) {
+    m_updatingControls = true;
     if (m_comboPowerMode) {
         int idx = 1;
         if (profile.powerMode == PowerMode::MaximumBatteryLife || profile.powerMode == PowerMode::BetterBattery) idx = 0;
         else if (profile.powerMode == PowerMode::Balanced) idx = 1;
         else idx = 2;
         SendMessageW(m_comboPowerMode, CB_SETCURSEL, idx, 0);
+        InvalidateRect(m_comboPowerMode, nullptr, FALSE);
     }
     if (m_comboSleep) {
         int idx = 0;
@@ -3808,6 +3754,7 @@ void UI::UpdateWindowsPowerControls(const ProfileSettings& profile) {
         else if (profile.sleepMinutes <= 30) idx = 3;
         else idx = 4;
         SendMessageW(m_comboSleep, CB_SETCURSEL, idx, 0);
+        InvalidateRect(m_comboSleep, nullptr, FALSE);
     }
     if (m_comboDisplayTimeout) {
         int idx = 0;
@@ -3817,32 +3764,40 @@ void UI::UpdateWindowsPowerControls(const ProfileSettings& profile) {
         else if (profile.displayTurnOffMinutes <= 15) idx = 3;
         else idx = 4;
         SendMessageW(m_comboDisplayTimeout, CB_SETCURSEL, idx, 0);
+        InvalidateRect(m_comboDisplayTimeout, nullptr, FALSE);
     }
     if (m_sliderCpuMin) {
         SendMessageW(m_sliderCpuMin, TBM_SETPOS, TRUE, profile.cpuMinStatePercent);
+        InvalidateRect(m_sliderCpuMin, nullptr, FALSE);
         if (m_lblCpuMinVal) SetWindowTextW(m_lblCpuMinVal, (std::to_wstring(profile.cpuMinStatePercent) + L"%").c_str());
     }
     if (m_sliderCpuMax) {
         SendMessageW(m_sliderCpuMax, TBM_SETPOS, TRUE, profile.cpuMaxStatePercent);
+        InvalidateRect(m_sliderCpuMax, nullptr, FALSE);
         if (m_lblCpuMaxVal) SetWindowTextW(m_lblCpuMaxVal, (std::to_wstring(profile.cpuMaxStatePercent) + L"%").c_str());
     }
+    m_updatingControls = false;
 }
 
 void UI::UpdateMetrics(const SystemMetrics& metrics) {
     m_cachedMetrics = metrics;
+    if (!IsWindowVisible(m_hwnd)) return;
 
-    if (m_lblFanStatus && m_fanMgr && m_fanMgr->IsAutoMode()) {
-        int r1 = metrics.fan1Rpm > 0 ? metrics.fan1Rpm : 2850;
-        int r2 = metrics.fan2Rpm > 0 ? metrics.fan2Rpm : 2980;
-        std::wstring fanText = L"Tachometer: " + std::to_wstring(r1) + L" RPM (CPU) | " + std::to_wstring(r2) + L" RPM (GPU)";
-        SetWindowTextW(m_lblFanStatus, fanText.c_str());
+    if (m_lblRefreshStatus && metrics.currentWidth > 0 && metrics.currentHeight > 0) {
+        std::wstring spec = std::to_wstring(metrics.currentWidth) + L"\u00D7" + std::to_wstring(metrics.currentHeight) + L" G-Sync";
+        wchar_t cur[64] = { 0 };
+        GetWindowTextW(m_lblRefreshStatus, cur, 64);
+        if (spec != cur) {
+            SetWindowTextW(m_lblRefreshStatus, spec.c_str());
+        }
     }
 
-    // Invalidate the header status badge and the bottom telemetry area to repaint clean cards
-    // Use layout engine rects for precise partial invalidation (B-08)
     const auto& L = m_layout;
-    InvalidateRect(m_hwnd, &L.rHeaderBadge, FALSE);
-    InvalidateRect(m_hwnd, &L.rTelemetry, FALSE);
+    if (!m_compactMode && L.rHeaderBadge.right > L.rHeaderBadge.left) {
+        InvalidateRect(m_hwnd, &L.rHeaderBadge, FALSE);
+    }
+    RECT rcTel = LayoutToClient(L.rTelemetry);
+    InvalidateRect(m_hwnd, &rcTel, FALSE);
 }
 
 void UI::UpdateFanDisplay() {}
@@ -3856,30 +3811,27 @@ void UI::UpdateGpuModeDisplay(GpuMode mode) {
                 SetWindowTextW(m_lblGpuModeDesc, L"Dynamic Display Switch (Advanced Optimus) enabled");
                 break;
             case GpuMode::IntegratedOnly:
-                SetWindowTextW(m_lblGpuModeDesc, L"Integrated GPU only: dGPU powered off for max battery");
+                SetWindowTextW(m_lblGpuModeDesc, L"Eco iGPU Only: NVIDIA dGPU powered down for battery");
                 break;
             case GpuMode::Hybrid:
                 SetWindowTextW(m_lblGpuModeDesc, L"Optimus Hybrid: Automatic GPU switching per application");
                 break;
             case GpuMode::DiscreteOnly:
-                SetWindowTextW(m_lblGpuModeDesc, L"Discrete GPU only (Direct MUX): Maximum frame rates");
+                SetWindowTextW(m_lblGpuModeDesc, L"Direct MUX (dGPU Only): Lowest latency & max FPS");
                 break;
         }
     }
-    if (m_btnGpuAuto) InvalidateRect(m_btnGpuAuto, nullptr, FALSE);
+    if (m_btnGpuAuto)       InvalidateRect(m_btnGpuAuto, nullptr, FALSE);
     if (m_btnGpuIntegrated) InvalidateRect(m_btnGpuIntegrated, nullptr, FALSE);
-    if (m_btnGpuHybrid) InvalidateRect(m_btnGpuHybrid, nullptr, FALSE);
-    if (m_btnGpuDiscrete) InvalidateRect(m_btnGpuDiscrete, nullptr, FALSE);
+    if (m_btnGpuHybrid)     InvalidateRect(m_btnGpuHybrid, nullptr, FALSE);
+    if (m_btnGpuDiscrete)   InvalidateRect(m_btnGpuDiscrete, nullptr, FALSE);
 }
 
 void UI::OnPowerModeChange(int index) {
     PowerMode mode = PowerMode::Balanced;
-    switch (index) {
-        case 0: mode = PowerMode::MaximumBatteryLife; break;
-        case 1: mode = PowerMode::Balanced; break;
-        case 2: mode = PowerMode::MaximumPerformance; break;
-        default: mode = PowerMode::Balanced; break;
-    }
+    if (index == 0) mode = PowerMode::MaximumBatteryLife;
+    else if (index == 2) mode = PowerMode::MaximumPerformance;
+
     if (m_winPowerMgr) {
         m_winPowerMgr->SetPowerMode(mode);
         m_winPowerMgr->CommitActiveScheme();
@@ -3893,7 +3845,7 @@ void UI::OnPowerModeChange(int index) {
 }
 
 void UI::OnSleepTimeoutChange(int index) {
-    int mins[] = { 0, 10, 20, 30, 60 };
+    const int mins[] = { 0, 10, 20, 30, 60 };
     int minutes = (index >= 0 && index < 5) ? mins[index] : 20;
     if (m_winPowerMgr) {
         m_winPowerMgr->SetSleepAfter(minutes, minutes);
@@ -3908,7 +3860,7 @@ void UI::OnSleepTimeoutChange(int index) {
 }
 
 void UI::OnDisplayTimeoutChange(int index) {
-    int mins[] = { 0, 5, 10, 15, 30 };
+    const int mins[] = { 0, 5, 10, 15, 30 };
     int minutes = (index >= 0 && index < 5) ? mins[index] : 5;
     if (m_winPowerMgr) {
         m_winPowerMgr->SetDisplayTurnOff(minutes, minutes);
@@ -3923,9 +3875,7 @@ void UI::OnDisplayTimeoutChange(int index) {
 }
 
 void UI::OnCpuMinSliderChange(int value) {
-    if (m_lblCpuMinVal) {
-        SetWindowTextW(m_lblCpuMinVal, (std::to_wstring(value) + L"%").c_str());
-    }
+    if (m_lblCpuMinVal) SetWindowTextW(m_lblCpuMinVal, (std::to_wstring(value) + L"%").c_str());
     if (m_winPowerMgr) {
         m_winPowerMgr->SetProcessorMinState(value, value);
         m_winPowerMgr->CommitActiveScheme();
@@ -3939,9 +3889,7 @@ void UI::OnCpuMinSliderChange(int value) {
 }
 
 void UI::OnCpuMaxSliderChange(int value) {
-    if (m_lblCpuMaxVal) {
-        SetWindowTextW(m_lblCpuMaxVal, (std::to_wstring(value) + L"%").c_str());
-    }
+    if (m_lblCpuMaxVal) SetWindowTextW(m_lblCpuMaxVal, (std::to_wstring(value) + L"%").c_str());
     if (m_winPowerMgr) {
         m_winPowerMgr->SetProcessorMaxState(value, value);
         m_winPowerMgr->CommitActiveScheme();
@@ -3960,13 +3908,12 @@ void UI::OnThemeSwatchClick(int themeIndex) {
     }
 }
 
-void UI::DrawGpuModeCard(HDC /*hdc*/, RECT /*rect*/) {}
-void UI::DrawFanCard(HDC /*hdc*/, RECT /*rect*/) {}
-void UI::DrawLedCard(HDC /*hdc*/, RECT /*rect*/) {}
-void UI::DrawProgressBar(HDC /*hdc*/, RECT /*rect*/, int /*percent*/, COLORREF /*color*/) {}
-void UI::DrawSegmentedButton(HDC /*hdc*/, RECT /*rect*/, const wchar_t* /*text*/, bool /*selected*/, bool /*pressed*/) {}
+void UI::DrawGpuModeCard(HDC, RECT) {}
+void UI::DrawFanCard(HDC, RECT) {}
+void UI::DrawLedCard(HDC, RECT) {}
+void UI::DrawProgressBar(HDC, RECT, int, COLORREF) {}
+void UI::DrawSegmentedButton(HDC, RECT, const wchar_t*, bool, bool) {}
 
-// §15: Borderless widget mode toggles
 void UI::ToggleCompactMode() {
     m_compactMode = !m_compactMode;
     if (m_btnCompact) {
@@ -3979,55 +3926,55 @@ void UI::ToggleCompactMode() {
         m_scrollY = 0;
         ShowScrollBar(m_hwnd, SB_VERT, FALSE);
 
-        // Switch to borderless mini floating widget
         SetWindowLongPtr(m_hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN);
         SetWindowLongPtr(m_hwnd, GWL_EXSTYLE, WS_EX_TOOLWINDOW | (m_alwaysOnTop ? WS_EX_TOPMOST : 0));
 
-        int newWidth = ScaleX(340);
-        int newHeight = ScaleY(138);
+        int newWidth = ScaleX(kCompactLogicalW);
+        int newHeight = ScaleY(kCompactLogicalH);
         SetWindowPos(m_hwnd, m_alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, newWidth, newHeight,
                      SWP_NOMOVE | SWP_FRAMECHANGED);
+
+        DWORD corner = DWMWCP_ROUND;
+        DwmSetWindowAttribute(m_hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
 
         const auto& metrics = Theme::ScaledMetrics(m_dpiX);
         m_layout = Layout::Compute(newWidth, newHeight, metrics, true, m_dpiX);
         LayoutControls();
-        InvalidateRect(m_hwnd, nullptr, TRUE);
+        RedrawWindow(m_hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     } else {
         m_borderless = false;
 
-        // Switch back to standard resizable windowed mode
         SetWindowLongPtr(m_hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_VSCROLL);
-        SetWindowLongPtr(m_hwnd, GWL_EXSTYLE, WS_EX_APPWINDOW);
+        SetWindowLongPtr(m_hwnd, GWL_EXSTYLE, WS_EX_APPWINDOW | (m_alwaysOnTop ? WS_EX_TOPMOST : 0));
 
         RECT workArea{};
         SystemParametersInfo(SPI_GETWORKAREA, 0, &workArea, 0);
         int screenW = workArea.right - workArea.left;
         int screenH = workArea.bottom - workArea.top;
-        int clientW = (screenW >= 1200) ? (std::min)(ScaleX(1020), screenW - 40) : (std::min)(ScaleX(560), screenW - 40);
-        int clientH = (std::min)(ScaleY(780), screenH - 80);
+        int clientW = (screenW >= 1200) ? (std::min)(ScaleX(kWindowLogicalW), screenW - 36) : (std::min)(ScaleX(580), screenW - 36);
+        int clientH = (std::min)(ScaleY(kWindowLogicalH), screenH - 56);
 
         RECT rect = { 0, 0, clientW, clientH };
         AdjustWindowRectEx(&rect, WS_OVERLAPPEDWINDOW | WS_VSCROLL, FALSE, WS_EX_APPWINDOW);
         int winW = rect.right - rect.left;
         int winH = rect.bottom - rect.top;
 
-        SetWindowPos(m_hwnd, HWND_NOTOPMOST, 0, 0, winW, winH, SWP_NOMOVE | SWP_FRAMECHANGED);
-
-        BOOL dark = TRUE;
-        DwmSetWindowAttribute(m_hwnd, 20, &dark, sizeof(dark));
-        DwmSetWindowAttribute(m_hwnd, 19, &dark, sizeof(dark));
+        SetWindowPos(m_hwnd, m_alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, winW, winH, SWP_NOMOVE | SWP_FRAMECHANGED);
+        Theme::SetTheme(m_hwnd, Theme::Current());
 
         const auto& metrics = Theme::ScaledMetrics(m_dpiX);
         m_layout = Layout::Compute(clientW, clientH, metrics, false, m_dpiX);
         m_contentHeight = m_layout.totalContentHeight;
         OnSize(SIZE_RESTORED, clientW, clientH);
     }
+    SaveSettings();
 }
 
 void UI::ToggleAlwaysOnTop() {
     m_alwaysOnTop = !m_alwaysOnTop;
     SetWindowPos(m_hwnd, m_alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (m_btnPin) InvalidateRect(m_btnPin, nullptr, FALSE);
 }
 
 void UI::ShowTrayMenu(POINT pt) {
@@ -4035,35 +3982,31 @@ void UI::ShowTrayMenu(POINT pt) {
     AppendMenuW(hMenu, MF_STRING, IDC_TRAY_SHOW, L"Open Power Configurator");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
 
-    UINT batFlag = (!m_isPerformanceMode) ? MF_CHECKED : MF_UNCHECKED;
-    UINT perfFlag = (m_isPerformanceMode) ? MF_CHECKED : MF_UNCHECKED;
-    AppendMenuW(hMenu, MF_STRING | batFlag, IDC_TRAY_PROFILE_BATTERY, L"Battery Saver Mode");
-    AppendMenuW(hMenu, MF_STRING | perfFlag, IDC_TRAY_PROFILE_PERF, L"Performance Mode");
+    AppendMenuW(hMenu, MF_STRING | (!m_isPerformanceMode ? MF_CHECKED : MF_UNCHECKED), IDC_TRAY_PROFILE_BATTERY, L"Eco Saver Mode");
+    AppendMenuW(hMenu, MF_STRING | (m_isPerformanceMode ? MF_CHECKED : MF_UNCHECKED),  IDC_TRAY_PROFILE_PERF,    L"Performance Mode");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
 
-    AppendMenuW(hMenu, MF_STRING, IDC_TRAY_FAN_SILENT, L"Fan: Silent");
-    AppendMenuW(hMenu, MF_STRING, IDC_TRAY_FAN_BALANCED, L"Fan: Balanced");
-    AppendMenuW(hMenu, MF_STRING, IDC_TRAY_FAN_COOL, L"Fan: Cool");
-    AppendMenuW(hMenu, MF_STRING, IDC_TRAY_FAN_MAX, L"Fan: Maximum");
+    AppendMenuW(hMenu, MF_STRING | (m_activeFanPreset == FanPreset::Silent   ? MF_CHECKED : MF_UNCHECKED), IDC_TRAY_FAN_SILENT,   L"Thermal: Silent");
+    AppendMenuW(hMenu, MF_STRING | (m_activeFanPreset == FanPreset::Balanced ? MF_CHECKED : MF_UNCHECKED), IDC_TRAY_FAN_BALANCED, L"Thermal: Balanced");
+    AppendMenuW(hMenu, MF_STRING | (m_activeFanPreset == FanPreset::Cool     ? MF_CHECKED : MF_UNCHECKED), IDC_TRAY_FAN_COOL,     L"Thermal: Cool (135W)");
+    AppendMenuW(hMenu, MF_STRING | (m_activeFanPreset == FanPreset::Max      ? MF_CHECKED : MF_UNCHECKED), IDC_TRAY_FAN_MAX,      L"Thermal: G-Mode (100%)");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
 
-    AppendMenuW(hMenu, MF_STRING, IDC_TRAY_LEDS_OFF, L"Turn Off LEDs");
+    AppendMenuW(hMenu, MF_STRING, IDC_TRAY_LEDS_OFF, L"Turn Off All LEDs");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
 
-    UINT compactFlag = m_compactMode ? MF_CHECKED : MF_UNCHECKED;
-    AppendMenuW(hMenu, MF_STRING | compactFlag, IDC_TRAY_WIDGET_COMPACT, L"Compact Mode");
-    UINT topFlag = m_alwaysOnTop ? MF_CHECKED : MF_UNCHECKED;
-    AppendMenuW(hMenu, MF_STRING | topFlag, IDC_TRAY_WIDGET_ALWAYS_ON_TOP, L"Always on Top");
+    AppendMenuW(hMenu, MF_STRING | (m_compactMode ? MF_CHECKED : MF_UNCHECKED), IDC_TRAY_WIDGET_COMPACT, L"Compact Mini-HUD");
+    AppendMenuW(hMenu, MF_STRING | (m_alwaysOnTop ? MF_CHECKED : MF_UNCHECKED), IDC_TRAY_WIDGET_ALWAYS_ON_TOP, L"Always on Top");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
 
     HMENU hThemeMenu = CreatePopupMenu();
     auto curTheme = Theme::Current();
+    AppendMenuW(hThemeMenu, MF_STRING | (curTheme == Theme::ThemeId::Stealth   ? MF_CHECKED : MF_UNCHECKED), IDC_TRAY_THEME_STEALTH,   L"Cryo Stealth (Default)");
     AppendMenuW(hThemeMenu, MF_STRING | (curTheme == Theme::ThemeId::Cyberpunk ? MF_CHECKED : MF_UNCHECKED), IDC_TRAY_THEME_CYBERPUNK, L"Cyberpunk (Neon District)");
-    AppendMenuW(hThemeMenu, MF_STRING | (curTheme == Theme::ThemeId::Stealth ? MF_CHECKED : MF_UNCHECKED), IDC_TRAY_THEME_STEALTH, L"Stealth (Minimal)");
-    AppendMenuW(hThemeMenu, MF_STRING | (curTheme == Theme::ThemeId::Spectrum ? MF_CHECKED : MF_UNCHECKED), IDC_TRAY_THEME_SPECTRUM, L"Vivid Spectrum (ROG)");
-    AppendMenuW(hThemeMenu, MF_STRING | (curTheme == Theme::ThemeId::Phosphor ? MF_CHECKED : MF_UNCHECKED), IDC_TRAY_THEME_PHOSPHOR, L"Phosphor (Matrix)");
+    AppendMenuW(hThemeMenu, MF_STRING | (curTheme == Theme::ThemeId::Spectrum  ? MF_CHECKED : MF_UNCHECKED), IDC_TRAY_THEME_SPECTRUM,  L"Vivid Spectrum");
+    AppendMenuW(hThemeMenu, MF_STRING | (curTheme == Theme::ThemeId::Phosphor  ? MF_CHECKED : MF_UNCHECKED), IDC_TRAY_THEME_PHOSPHOR,  L"Phosphor (Amber CRT)");
     AppendMenuW(hThemeMenu, MF_STRING | (curTheme == Theme::ThemeId::Solarized ? MF_CHECKED : MF_UNCHECKED), IDC_TRAY_THEME_SOLARIZED, L"Solarized (Light)");
-    AppendMenuW(hThemeMenu, MF_STRING | (curTheme == Theme::ThemeId::Legacy ? MF_CHECKED : MF_UNCHECKED), IDC_TRAY_THEME_LEGACY, L"Legacy (Obsidian)");
+    AppendMenuW(hThemeMenu, MF_STRING | (curTheme == Theme::ThemeId::Legacy    ? MF_CHECKED : MF_UNCHECKED), IDC_TRAY_THEME_LEGACY,    L"Legacy Obsidian");
     AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hThemeMenu), L"Interface Theme");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
 
@@ -4077,253 +4020,191 @@ void UI::ShowTrayMenu(POINT pt) {
 void UI::ToggleWindowVisibility() {
     if (IsWindowVisible(m_hwnd)) {
         ShowWindow(m_hwnd, SW_HIDE);
-        SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+        if (m_monitor) m_monitor->SetUiVisible(false);
     } else {
         ShowWindow(m_hwnd, SW_RESTORE);
         SetForegroundWindow(m_hwnd);
+        if (m_monitor) m_monitor->SetUiVisible(true);
     }
 }
 
 void UI::SaveSettings() {
-    HKEY hKey;
+    HKEY hKey = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\PowerConfigurator", 0, nullptr,
                         REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
-        DWORD autoPower = (m_powerMgr && m_powerMgr->IsAutoSwitchEnabled()) ? 1 : 0;
-        RegSetValueExW(hKey, L"AutoPower", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&autoPower), sizeof(autoPower));
+        auto WriteDword = [&](const wchar_t* name, DWORD v) {
+            RegSetValueExW(hKey, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&v), sizeof(v));
+        };
+
+        WriteDword(L"AutoPower", (m_powerMgr && m_powerMgr->IsAutoSwitchEnabled()) ? 1 : 0);
+        WriteDword(L"AutoFan",   (m_fanMgr && m_fanMgr->IsAutoMode()) ? 1 : 0);
+        WriteDword(L"AutoLed",   m_autoLedEnabled ? 1 : 0);
+        WriteDword(L"GpuMode",   static_cast<DWORD>(m_activeGpuMode));
+        WriteDword(L"FanPreset", static_cast<DWORD>(m_activeFanPreset));
+        WriteDword(Theme::ThemeRegKey(), static_cast<DWORD>(Theme::Current()));
 
         if (m_powerMgr) {
-            DWORD batCpu = m_powerMgr->GetBatteryProfile().cpuPl1Watts;
-            DWORD batGpu = m_powerMgr->GetBatteryProfile().gpuPowerLimitMw / 1000;
-            DWORD perfCpu = m_powerMgr->GetPerformanceProfile().cpuPl1Watts;
-            DWORD perfGpu = m_powerMgr->GetPerformanceProfile().gpuPowerLimitMw / 1000;
+            const auto& bat  = m_powerMgr->GetBatteryProfile();
+            const auto& perf = m_powerMgr->GetPerformanceProfile();
 
-            RegSetValueExW(hKey, L"BatteryCpuWatts", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&batCpu), sizeof(batCpu));
-            RegSetValueExW(hKey, L"BatteryGpuWatts", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&batGpu), sizeof(batGpu));
-            RegSetValueExW(hKey, L"PerfCpuWatts", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&perfCpu), sizeof(perfCpu));
-            RegSetValueExW(hKey, L"PerfGpuWatts", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&perfGpu), sizeof(perfGpu));
+            WriteDword(L"BatteryCpuWatts", static_cast<DWORD>(bat.cpuPl1Watts));
+            WriteDword(L"BatteryGpuWatts", static_cast<DWORD>(bat.gpuPowerLimitMw / 1000));
+            WriteDword(L"PerfCpuWatts",    static_cast<DWORD>(perf.cpuPl1Watts));
+            WriteDword(L"PerfGpuWatts",    static_cast<DWORD>(perf.gpuPowerLimitMw / 1000));
 
-            DWORD autoRef = m_powerMgr->GetBatteryProfile().autoRefreshRate ? 1 : 0;
-            DWORD batRef = static_cast<DWORD>(m_powerMgr->GetBatteryProfile().refreshRateHz);
-            DWORD perfRef = static_cast<DWORD>(m_powerMgr->GetPerformanceProfile().refreshRateHz);
-            RegSetValueExW(hKey, L"AutoRefresh", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&autoRef), sizeof(autoRef));
-            RegSetValueExW(hKey, L"BatteryRefreshRate", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&batRef), sizeof(batRef));
-            RegSetValueExW(hKey, L"PerfRefreshRate", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&perfRef), sizeof(perfRef));
+            WriteDword(L"AutoRefresh",        bat.autoRefreshRate ? 1 : 0);
+            WriteDword(L"BatteryRefreshRate", static_cast<DWORD>(bat.refreshRateHz));
+            WriteDword(L"PerfRefreshRate",    static_cast<DWORD>(perf.refreshRateHz));
+
+            // Separate Battery vs Performance OS power profile persistence (no cross-clobbering!)
+            WriteDword(L"BatPowerMode",    static_cast<DWORD>(bat.powerMode));
+            WriteDword(L"BatCpuMinState",  static_cast<DWORD>(bat.cpuMinStatePercent));
+            WriteDword(L"BatCpuMaxState",  static_cast<DWORD>(bat.cpuMaxStatePercent));
+            WriteDword(L"BatSleepMinutes", static_cast<DWORD>(bat.sleepMinutes));
+            WriteDword(L"BatDispMinutes",  static_cast<DWORD>(bat.displayTurnOffMinutes));
+
+            WriteDword(L"PerfPowerMode",    static_cast<DWORD>(perf.powerMode));
+            WriteDword(L"PerfCpuMinState",  static_cast<DWORD>(perf.cpuMinStatePercent));
+            WriteDword(L"PerfCpuMaxState",  static_cast<DWORD>(perf.cpuMaxStatePercent));
+            WriteDword(L"PerfSleepMinutes", static_cast<DWORD>(perf.sleepMinutes));
+            WriteDword(L"PerfDispMinutes",  static_cast<DWORD>(perf.displayTurnOffMinutes));
         }
 
-        DWORD autoFan = (m_fanMgr && m_fanMgr->IsAutoMode()) ? 1 : 0;
-        RegSetValueExW(hKey, L"AutoFan", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&autoFan), sizeof(autoFan));
+        if (m_comboLedZone)  WriteDword(L"LedZone",  static_cast<DWORD>(SendMessage(m_comboLedZone, CB_GETCURSEL, 0, 0)));
+        if (m_comboLedMode)  WriteDword(L"LedMode",  static_cast<DWORD>(SendMessage(m_comboLedMode, CB_GETCURSEL, 0, 0)));
+        if (m_comboLedColor) WriteDword(L"LedColor", static_cast<DWORD>(SendMessage(m_comboLedColor, CB_GETCURSEL, 0, 0)));
+        WriteDword(L"CustomLedColor", static_cast<DWORD>(m_customLedColor));
+        if (m_sliderLedBrightness) WriteDword(L"LedBrightness", static_cast<DWORD>(SendMessage(m_sliderLedBrightness, TBM_GETPOS, 0, 0)));
+        if (m_sliderLedSpeed)      WriteDword(L"LedSpeed",      static_cast<DWORD>(SendMessage(m_sliderLedSpeed, TBM_GETPOS, 0, 0)));
 
-        DWORD autoLed = m_autoLedEnabled ? 1 : 0;
-        RegSetValueExW(hKey, L"AutoLed", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&autoLed), sizeof(autoLed));
+        WriteDword(L"WidgetCompact",     m_compactMode ? 1 : 0);
+        WriteDword(L"WidgetAlwaysOnTop", m_alwaysOnTop ? 1 : 0);
 
-        // GPU Mode persistence (B-09)
-        DWORD gpuModeVal = static_cast<DWORD>(m_activeGpuMode);
-        RegSetValueExW(hKey, L"GpuMode", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&gpuModeVal), sizeof(gpuModeVal));
-
-        // Windows Power settings persistence (B-09)
-        if (m_powerMgr) {
-            DWORD powerModeVal = static_cast<DWORD>(m_powerMgr->GetBatteryProfile().powerMode);
-            RegSetValueExW(hKey, L"PowerMode", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&powerModeVal), sizeof(powerModeVal));
-
-            DWORD cpuMinVal = static_cast<DWORD>(m_powerMgr->GetBatteryProfile().cpuMinStatePercent);
-            RegSetValueExW(hKey, L"CpuMinState", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&cpuMinVal), sizeof(cpuMinVal));
-
-            DWORD cpuMaxVal = static_cast<DWORD>(m_powerMgr->GetBatteryProfile().cpuMaxStatePercent);
-            RegSetValueExW(hKey, L"CpuMaxState", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&cpuMaxVal), sizeof(cpuMaxVal));
-
-            DWORD sleepVal = static_cast<DWORD>(m_powerMgr->GetBatteryProfile().sleepMinutes);
-            RegSetValueExW(hKey, L"SleepMinutes", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&sleepVal), sizeof(sleepVal));
-
-            DWORD dispVal = static_cast<DWORD>(m_powerMgr->GetBatteryProfile().displayTurnOffMinutes);
-            RegSetValueExW(hKey, L"DisplayTurnOffMinutes", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dispVal), sizeof(dispVal));
-        }
-
-        // Theme persistence (F-06)
-        DWORD themeIdx = static_cast<DWORD>(Theme::Current());
-        RegSetValueExW(hKey, Theme::ThemeRegKey(), 0, REG_DWORD, reinterpret_cast<const BYTE*>(&themeIdx), sizeof(themeIdx));
-
-        if (m_comboLedZone) {
-            DWORD z = static_cast<DWORD>(SendMessage(m_comboLedZone, CB_GETCURSEL, 0, 0));
-            RegSetValueExW(hKey, L"LedZone", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&z), sizeof(z));
-        }
-        if (m_comboLedMode) {
-            DWORD m = static_cast<DWORD>(SendMessage(m_comboLedMode, CB_GETCURSEL, 0, 0));
-            RegSetValueExW(hKey, L"LedMode", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&m), sizeof(m));
-        }
-        if (m_comboLedColor) {
-            DWORD c = static_cast<DWORD>(SendMessage(m_comboLedColor, CB_GETCURSEL, 0, 0));
-            RegSetValueExW(hKey, L"LedColor", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&c), sizeof(c));
-        }
-        DWORD custCol = static_cast<DWORD>(m_customLedColor);
-        RegSetValueExW(hKey, L"CustomLedColor", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&custCol), sizeof(custCol));
-
-        if (m_sliderLedBrightness) {
-            DWORD br = static_cast<DWORD>(SendMessage(m_sliderLedBrightness, TBM_GETPOS, 0, 0));
-            RegSetValueExW(hKey, L"LedBrightness", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&br), sizeof(br));
-        }
-        if (m_sliderLedSpeed) {
-            DWORD sp = static_cast<DWORD>(SendMessage(m_sliderLedSpeed, TBM_GETPOS, 0, 0));
-            RegSetValueExW(hKey, L"LedSpeed", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&sp), sizeof(sp));
-        }
-
-        // §15: Borderless widget persistence
-        DWORD compact = m_compactMode ? 1 : 0;
-        RegSetValueExW(hKey, L"WidgetCompact", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&compact), sizeof(compact));
-        DWORD alwaysTop = m_alwaysOnTop ? 1 : 0;
-        RegSetValueExW(hKey, L"WidgetAlwaysOnTop", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&alwaysTop), sizeof(alwaysTop));
         RECT wr;
-        if (GetWindowRect(m_hwnd, &wr)) {
-            DWORD wx = static_cast<DWORD>(wr.left);
-            DWORD wy = static_cast<DWORD>(wr.top);
-            DWORD ww = static_cast<DWORD>(wr.right - wr.left);
-            DWORD wh = static_cast<DWORD>(wr.bottom - wr.top);
-            RegSetValueExW(hKey, L"WidgetPosX", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&wx), sizeof(wx));
-            RegSetValueExW(hKey, L"WidgetPosY", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&wy), sizeof(wy));
-            RegSetValueExW(hKey, L"WidgetSizeW", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&ww), sizeof(ww));
-            RegSetValueExW(hKey, L"WidgetSizeH", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&wh), sizeof(wh));
+        if (m_hwnd && GetWindowRect(m_hwnd, &wr)) {
+            WriteDword(L"WidgetPosX", static_cast<DWORD>(wr.left));
+            WriteDword(L"WidgetPosY", static_cast<DWORD>(wr.top));
+            if (!m_compactMode) {
+                WriteDword(L"WindowSizeW", static_cast<DWORD>(wr.right - wr.left));
+                WriteDword(L"WindowSizeH", static_cast<DWORD>(wr.bottom - wr.top));
+            }
         }
-
         RegCloseKey(hKey);
     }
 }
 
 void UI::LoadSettings() {
-    HKEY hKey;
+    HKEY hKey = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\PowerConfigurator", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
-        DWORD val = 0;
-        DWORD size = sizeof(val);
+        auto ReadDword = [&](const wchar_t* name, DWORD& outVal) -> bool {
+            DWORD sz = sizeof(DWORD);
+            return RegQueryValueExW(hKey, name, nullptr, nullptr, reinterpret_cast<BYTE*>(&outVal), &sz) == ERROR_SUCCESS;
+        };
 
-        if (RegQueryValueExW(hKey, L"AutoPower", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS) {
+        DWORD val = 0;
+        if (ReadDword(L"AutoPower", val)) {
             bool enabled = (val != 0);
             if (m_powerMgr) m_powerMgr->SetAutoSwitchEnabled(enabled);
             if (m_chkAutoPower) SendMessage(m_chkAutoPower, BM_SETCHECK, enabled ? BST_CHECKED : BST_UNCHECKED, 0);
         }
 
         if (m_powerMgr) {
-            size = sizeof(val);
-            if (RegQueryValueExW(hKey, L"BatteryCpuWatts", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS && val >= 15 && val <= 125) {
-                m_powerMgr->GetBatteryProfileMutable().cpuPl1Watts = val;
-            }
-            size = sizeof(val);
-            if (RegQueryValueExW(hKey, L"BatteryGpuWatts", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS && val >= 30 && val <= 200) {
-                m_powerMgr->GetBatteryProfileMutable().gpuPowerLimitMw = val * 1000;
-            }
-            size = sizeof(val);
-            if (RegQueryValueExW(hKey, L"PerfCpuWatts", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS && val >= 15 && val <= 125) {
-                m_powerMgr->GetPerformanceProfileMutable().cpuPl1Watts = val;
-            }
-            size = sizeof(val);
-            if (RegQueryValueExW(hKey, L"PerfGpuWatts", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS && val >= 30 && val <= 200) {
-                m_powerMgr->GetPerformanceProfileMutable().gpuPowerLimitMw = val * 1000;
-            }
-            size = sizeof(val);
-            if (RegQueryValueExW(hKey, L"AutoRefresh", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS) {
+            auto& bat  = m_powerMgr->GetBatteryProfileMutable();
+            auto& perf = m_powerMgr->GetPerformanceProfileMutable();
+
+            if (ReadDword(L"BatteryCpuWatts", val) && val >= 15 && val <= 125) bat.cpuPl1Watts = static_cast<int>(val);
+            if (ReadDword(L"BatteryGpuWatts", val) && val >= 30 && val <= 175) bat.gpuPowerLimitMw = static_cast<int>(val) * 1000;
+            if (ReadDword(L"PerfCpuWatts", val)    && val >= 15 && val <= 125) perf.cpuPl1Watts = static_cast<int>(val);
+            if (ReadDword(L"PerfGpuWatts", val)    && val >= 30 && val <= 175) perf.gpuPowerLimitMw = static_cast<int>(val) * 1000;
+
+            if (ReadDword(L"AutoRefresh", val)) {
                 bool autoRef = (val != 0);
-                m_powerMgr->GetBatteryProfileMutable().autoRefreshRate = autoRef;
-                m_powerMgr->GetPerformanceProfileMutable().autoRefreshRate = autoRef;
-                if (m_chkAutoRefresh) SendMessage(m_chkAutoRefresh, BM_SETCHECK, autoRef ? BST_CHECKED : BST_UNCHECKED, 0);
+                bat.autoRefreshRate = autoRef;
+                perf.autoRefreshRate = autoRef;
             }
-            size = sizeof(val);
-            if (RegQueryValueExW(hKey, L"BatteryRefreshRate", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS && val >= 30 && val <= 480) {
-                m_powerMgr->GetBatteryProfileMutable().refreshRateHz = static_cast<int>(val);
-            }
-            size = sizeof(val);
-            if (RegQueryValueExW(hKey, L"PerfRefreshRate", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS && val >= 30 && val <= 480) {
-                m_powerMgr->GetPerformanceProfileMutable().refreshRateHz = static_cast<int>(val);
-            }
+            if (ReadDword(L"BatteryRefreshRate", val) && val >= 30 && val <= 480) bat.refreshRateHz = static_cast<int>(val);
+            if (ReadDword(L"PerfRefreshRate", val)    && val >= 30 && val <= 480) perf.refreshRateHz = static_cast<int>(val);
+
+            if (ReadDword(L"BatPowerMode", val)    && val <= 4)   bat.powerMode = static_cast<PowerMode>(val);
+            if (ReadDword(L"BatCpuMinState", val)  && val <= 100) bat.cpuMinStatePercent = static_cast<int>(val);
+            if (ReadDword(L"BatCpuMaxState", val)  && val >= 5 && val <= 100) bat.cpuMaxStatePercent = static_cast<int>(val);
+            if (ReadDword(L"BatSleepMinutes", val) && val <= 240) bat.sleepMinutes = static_cast<int>(val);
+            if (ReadDword(L"BatDispMinutes", val)  && val <= 240) bat.displayTurnOffMinutes = static_cast<int>(val);
+
+            if (ReadDword(L"PerfPowerMode", val)    && val <= 4)   perf.powerMode = static_cast<PowerMode>(val);
+            if (ReadDword(L"PerfCpuMinState", val)  && val <= 100) perf.cpuMinStatePercent = static_cast<int>(val);
+            if (ReadDword(L"PerfCpuMaxState", val)  && val >= 5 && val <= 100) perf.cpuMaxStatePercent = static_cast<int>(val);
+            if (ReadDword(L"PerfSleepMinutes", val) && val <= 240) perf.sleepMinutes = static_cast<int>(val);
+            if (ReadDword(L"PerfDispMinutes", val)  && val <= 240) perf.displayTurnOffMinutes = static_cast<int>(val);
         }
 
-        size = sizeof(val);
-        if (RegQueryValueExW(hKey, L"AutoFan", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS) {
+        if (ReadDword(L"AutoFan", val)) {
             if (m_fanMgr) m_fanMgr->EnableAutoMode(val != 0);
             if (m_chkAutoFan) SendMessage(m_chkAutoFan, BM_SETCHECK, (val != 0) ? BST_CHECKED : BST_UNCHECKED, 0);
         }
-
-        size = sizeof(val);
-        if (RegQueryValueExW(hKey, L"AutoLed", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS) {
+        if (ReadDword(L"FanPreset", val) && val <= 3) {
+            m_activeFanPreset = static_cast<FanPreset>(val);
+        }
+        if (ReadDword(L"AutoLed", val)) {
             m_autoLedEnabled = (val != 0);
             if (m_chkAutoLed) SendMessage(m_chkAutoLed, BM_SETCHECK, m_autoLedEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
         }
 
-        // Theme persistence (F-06)
-        size = sizeof(val);
-        if (RegQueryValueExW(hKey, Theme::ThemeRegKey(), nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS) {
+        // Theme (refresh fonts safely — never leave dangling HFONTs!)
+        if (ReadDword(Theme::ThemeRegKey(), val) && val <= static_cast<DWORD>(Theme::ThemeId::Legacy)) {
             Theme::SetTheme(m_hwnd, static_cast<Theme::ThemeId>(val));
+            RefreshFonts();
         }
 
-        // §15: Borderless widget persistence — load compact/always-on-top/position
-        size = sizeof(val);
-        if (RegQueryValueExW(hKey, L"WidgetCompact", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS) {
-            m_compactMode = (val != 0);
-        }
-        size = sizeof(val);
-        if (RegQueryValueExW(hKey, L"WidgetAlwaysOnTop", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS) {
-            m_alwaysOnTop = (val != 0);
-        }
-        int savedX = CW_USEDEFAULT, savedY = CW_USEDEFAULT;
-        DWORD savedW = 0, savedH = 0;
-        size = sizeof(savedX);
-        if (RegQueryValueExW(hKey, L"WidgetPosX", nullptr, nullptr, reinterpret_cast<BYTE*>(&savedX), &size) == ERROR_SUCCESS &&
-            RegQueryValueExW(hKey, L"WidgetPosY", nullptr, nullptr, reinterpret_cast<BYTE*>(&savedY), &size) == ERROR_SUCCESS &&
-            RegQueryValueExW(hKey, L"WidgetSizeW", nullptr, nullptr, reinterpret_cast<BYTE*>(&savedW), &size) == ERROR_SUCCESS &&
-            RegQueryValueExW(hKey, L"WidgetSizeH", nullptr, nullptr, reinterpret_cast<BYTE*>(&savedH), &size) == ERROR_SUCCESS &&
-            savedW > 0 && savedH > 0) {
-            RECT wa{};
-            SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
-            int maxW = wa.right - wa.left;
-            int maxH = wa.bottom - wa.top;
+        // Restore window position safely on visible monitor
+        DWORD posX = 0, posY = 0;
+        if (ReadDword(L"WidgetPosX", posX) && ReadDword(L"WidgetPosY", posY)) {
+            int sx = static_cast<int>(posX);
+            int sy = static_cast<int>(posY);
+            RECT curWr{};
+            GetWindowRect(m_hwnd, &curWr);
+            int w = curWr.right - curWr.left;
+            int h = curWr.bottom - curWr.top;
+
             if (!m_compactMode) {
-                if (savedW < static_cast<DWORD>(ScaleX(460))) savedW = ScaleX(560);
-                if (savedH < static_cast<DWORD>(ScaleY(380))) savedH = (std::min)(static_cast<DWORD>(ScaleY(860)), static_cast<DWORD>(maxH - 60));
+                DWORD sw = 0, sh = 0;
+                if (ReadDword(L"WindowSizeW", sw) && ReadDword(L"WindowSizeH", sh) &&
+                    sw >= static_cast<DWORD>(ScaleX(520)) && sh >= static_cast<DWORD>(ScaleY(460))) {
+                    w = static_cast<int>(sw);
+                    h = static_cast<int>(sh);
+                }
+            } else {
+                w = ScaleX(kCompactLogicalW);
+                h = ScaleY(kCompactLogicalH);
             }
-            if (static_cast<int>(savedH) > maxH - 40) savedH = static_cast<DWORD>(maxH - 40);
-            if (static_cast<int>(savedW) > maxW - 40) savedW = static_cast<DWORD>(maxW - 40);
-            if (savedY < wa.top) savedY = wa.top;
-            if (savedX < wa.left) savedX = wa.left;
 
-            // Validate position is on a visible monitor
-            RECT testRect = { (LONG)savedX, (LONG)savedY, (LONG)(savedX + savedW), (LONG)(savedY + savedH) };
+            RECT testRect = { sx, sy, sx + w, sy + h };
             if (MonitorFromRect(&testRect, MONITOR_DEFAULTTONULL) != nullptr) {
-                SetWindowPos(m_hwnd, nullptr, (int)savedX, (int)savedY, (int)savedW, (int)savedH, SWP_NOZORDER | SWP_NOACTIVATE);
+                SetWindowPos(m_hwnd, m_alwaysOnTop ? HWND_TOPMOST : nullptr, sx, sy, w, h,
+                             (m_alwaysOnTop ? 0 : SWP_NOZORDER) | SWP_NOACTIVATE);
             }
         }
 
-        size = sizeof(val);
-        if (RegQueryValueExW(hKey, L"CustomLedColor", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS) {
-            m_customLedColor = static_cast<COLORREF>(val);
-        }
-        size = sizeof(val);
-        if (RegQueryValueExW(hKey, L"LedZone", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS) {
-            if (m_comboLedZone) SendMessage(m_comboLedZone, CB_SETCURSEL, val, 0);
-        }
-        size = sizeof(val);
-        if (RegQueryValueExW(hKey, L"LedMode", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS) {
-            if (m_comboLedMode) SendMessage(m_comboLedMode, CB_SETCURSEL, val, 0);
-        }
-        size = sizeof(val);
-        if (RegQueryValueExW(hKey, L"LedColor", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS) {
-            if (m_comboLedColor) SendMessage(m_comboLedColor, CB_SETCURSEL, val, 0);
-        }
+        if (ReadDword(L"CustomLedColor", val)) m_customLedColor = static_cast<COLORREF>(val);
+        if (ReadDword(L"LedZone", val)  && m_comboLedZone)  SendMessage(m_comboLedZone, CB_SETCURSEL, val, 0);
+        if (ReadDword(L"LedMode", val)  && m_comboLedMode)  SendMessage(m_comboLedMode, CB_SETCURSEL, val, 0);
+        if (ReadDword(L"LedColor", val) && m_comboLedColor) SendMessage(m_comboLedColor, CB_SETCURSEL, val, 0);
 
-        size = sizeof(val);
-        if (RegQueryValueExW(hKey, L"LedBrightness", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS && val <= 100) {
-            m_currentLedBrightness = val;
+        if (ReadDword(L"LedBrightness", val) && val <= 100) {
+            m_currentLedBrightness = static_cast<int>(val);
             if (m_sliderLedBrightness) SendMessage(m_sliderLedBrightness, TBM_SETPOS, TRUE, val);
             if (m_lblLedBrightness) SetWindowTextW(m_lblLedBrightness, (L"Brightness: " + std::to_wstring(val) + L"%").c_str());
         }
-        size = sizeof(val);
-        if (RegQueryValueExW(hKey, L"LedSpeed", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS && val >= 1 && val <= 10) {
-            m_currentLedSpeed = val;
+        if (ReadDword(L"LedSpeed", val) && val >= 1 && val <= 10) {
+            m_currentLedSpeed = static_cast<int>(val);
             if (m_sliderLedSpeed) SendMessage(m_sliderLedSpeed, TBM_SETPOS, TRUE, val);
             if (m_lblLedSpeed) {
-                std::wstring spdDesc = (val <= 3) ? L" (Slow)" : (val <= 7) ? L" (Medium)" : L" (Fast)";
-                SetWindowTextW(m_lblLedSpeed, (L"Speed: " + std::to_wstring(val) + spdDesc).c_str());
+                std::wstring spdDesc = (val <= 3) ? L" (Slow)" : (val <= 7) ? L" (Med)" : L" (Fast)";
+                SetWindowTextW(m_lblLedSpeed, (L"Tempo: " + std::to_wstring(val) + spdDesc).c_str());
             }
         }
 
-        // Load GPU Mode (B-09)
-        size = sizeof(val);
-        if (RegQueryValueExW(hKey, L"GpuMode", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS) {
+        if (ReadDword(L"GpuMode", val)) {
             GpuMode gm = static_cast<GpuMode>(val);
             if (gm >= GpuMode::Auto && gm <= GpuMode::DiscreteOnly) {
                 m_activeGpuMode = gm;
@@ -4332,68 +4213,35 @@ void UI::LoadSettings() {
             }
         }
 
-        // Load Windows Power Settings (B-09)
-        size = sizeof(val);
-        if (RegQueryValueExW(hKey, L"PowerMode", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS && m_powerMgr) {
-            PowerMode pm = static_cast<PowerMode>(val);
-            m_powerMgr->GetBatteryProfileMutable().powerMode = pm;
-            m_powerMgr->GetPerformanceProfileMutable().powerMode = pm;
-            if (m_winPowerMgr) m_winPowerMgr->SetPowerMode(pm);
-        }
-
-        size = sizeof(val);
-        if (RegQueryValueExW(hKey, L"CpuMinState", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS && m_powerMgr) {
-            m_powerMgr->GetBatteryProfileMutable().cpuMinStatePercent = val;
-            m_powerMgr->GetPerformanceProfileMutable().cpuMinStatePercent = val;
-            if (m_winPowerMgr) m_winPowerMgr->SetProcessorMinState(val, val);
-        }
-
-        size = sizeof(val);
-        if (RegQueryValueExW(hKey, L"CpuMaxState", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS && m_powerMgr) {
-            m_powerMgr->GetBatteryProfileMutable().cpuMaxStatePercent = val;
-            m_powerMgr->GetPerformanceProfileMutable().cpuMaxStatePercent = val;
-            if (m_winPowerMgr) m_winPowerMgr->SetProcessorMaxState(val, val);
-        }
-
-        size = sizeof(val);
-        if (RegQueryValueExW(hKey, L"SleepMinutes", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS && m_powerMgr) {
-            m_powerMgr->GetBatteryProfileMutable().sleepMinutes = val;
-            m_powerMgr->GetPerformanceProfileMutable().sleepMinutes = val;
-            if (m_winPowerMgr) m_winPowerMgr->SetSleepAfter(val, val);
-        }
-
-        size = sizeof(val);
-        if (RegQueryValueExW(hKey, L"DisplayTurnOffMinutes", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS && m_powerMgr) {
-            m_powerMgr->GetBatteryProfileMutable().displayTurnOffMinutes = val;
-            m_powerMgr->GetPerformanceProfileMutable().displayTurnOffMinutes = val;
-            if (m_winPowerMgr) m_winPowerMgr->SetDisplayTurnOff(val, val);
-        }
-
-        if (m_powerMgr) {
-            const ProfileSettings& prof = m_isPerformanceMode ?
-                m_powerMgr->GetPerformanceProfile() : m_powerMgr->GetBatteryProfile();
-            UpdateWindowsPowerControls(prof);
-        }
-
         RegCloseKey(hKey);
     }
 
-    HKEY hRunKey;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ, &hRunKey) == ERROR_SUCCESS) {
-        if (RegQueryValueExW(hRunKey, L"PowerConfigurator", nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
-            if (m_chkStartup) SendMessage(m_chkStartup, BM_SETCHECK, BST_CHECKED, 0);
+    // Check elevated Scheduled Task (or migrate legacy Run registry key)
+    bool hasStartup = IsStartupTaskRegistered();
+    if (!hasStartup) {
+        HKEY hRunKey = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ, &hRunKey) == ERROR_SUCCESS) {
+            if (RegQueryValueExW(hRunKey, L"PowerConfigurator", nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+                hasStartup = true;
+            }
+            RegCloseKey(hRunKey);
         }
-        RegCloseKey(hRunKey);
+        if (hasStartup) {
+            OnStartupToggle(true); // Auto-upgrade broken Run key to elevated Scheduled Task!
+        }
+    }
+    if (m_chkStartup) {
+        SendMessage(m_chkStartup, BM_SETCHECK, hasStartup ? BST_CHECKED : BST_UNCHECKED, 0);
     }
 }
 
 std::wstring UI::GetGpuModeStatusString(GpuMode mode) {
     switch (mode) {
-        case GpuMode::Auto: return L"Auto (Optimus)";
-        case GpuMode::IntegratedOnly: return L"iGPU Only";
-        case GpuMode::Hybrid: return L"Hybrid";
-        case GpuMode::DiscreteOnly: return L"dGPU Only (MUX)";
-        default: return L"Unknown";
+        case GpuMode::Auto:           return L"Auto DDS";
+        case GpuMode::IntegratedOnly: return L"Eco iGPU";
+        case GpuMode::Hybrid:         return L"Hybrid Optimus";
+        case GpuMode::DiscreteOnly:   return L"dGPU Direct";
+        default:                      return L"Hybrid";
     }
 }
 
@@ -4403,14 +4251,14 @@ void UI::CreateTrayIcon() {
     m_nid.uID = 1;
     m_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     m_nid.uCallbackMessage = WM_TRAYICON;
-    m_nid.hIcon = LoadIcon(m_hInstance, MAKEINTRESOURCE(101));
-    if (!m_nid.hIcon) {
-        m_nid.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
-    }
-    StringCchCopyW(m_nid.szTip, ARRAYSIZE(m_nid.szTip), L"Power Configurator");
+    m_nid.hIcon = m_appIconSmall ? m_appIconSmall : LoadIcon(nullptr, IDI_APPLICATION);
+    StringCchCopyW(m_nid.szTip, ARRAYSIZE(m_nid.szTip), L"Power Configurator \u2014 Alienware m16 R2");
     Shell_NotifyIcon(NIM_ADD, &m_nid);
 }
 
 void UI::DestroyTrayIcon() {
-    Shell_NotifyIcon(NIM_DELETE, &m_nid);
+    if (m_nid.hWnd) {
+        Shell_NotifyIcon(NIM_DELETE, &m_nid);
+        m_nid.hWnd = nullptr;
+    }
 }

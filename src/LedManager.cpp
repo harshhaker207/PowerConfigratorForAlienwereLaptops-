@@ -40,13 +40,17 @@ LedManager::~LedManager() {
 
 void LedManager::Log(const std::wstring& msg) {
     if (m_logCallback) m_logCallback(msg);
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, L"C:\\Users\\harsh\\PowerConfigurator\\debug.log", L"a, ccs=UTF-8") == 0 && f) {
-        SYSTEMTIME st;
-        GetLocalTime(&st);
-        fwprintf(f, L"[%02d:%02d:%02d.%03d] [LED] %s\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msg.c_str());
-        fclose(f);
+#ifdef _DEBUG
+    OutputDebugStringW((L"[LED] " + msg + L"\n").c_str());
+#endif
+}
+
+static std::wstring GetLocalAppDataSubPath(const wchar_t* relPath) {
+    wchar_t base[MAX_PATH] = { 0 };
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, base))) {
+        return std::wstring(base) + L"\\" + relPath;
     }
+    return L"";
 }
 
 bool LedManager::EnsureDevicesOpen() {
@@ -169,15 +173,10 @@ bool LedManager::Initialize(LogCallback logCallback, WindowsPowerManager* winPow
 }
 
 void LedManager::Shutdown() {
+    if (!m_initialized) return;
     StopDynamicEffects();
-    TurnOffAllLeds();
     CloseDevices();
-
-    if (m_lightFxModule) {
-        FreeLibrary(m_lightFxModule);
-        m_lightFxModule = nullptr;
-    }
-
+    UnloadLightFxDll();
     m_initialized = false;
 }
 
@@ -248,9 +247,12 @@ bool LedManager::LoadLightFxDll() {
         // 1. Current working directory or application binary directory
         m_lightFxModule = LoadLibraryW(L"LightFX.dll");
 
-        // 2. AlienFX Tools x64 installation
+        // 2. AlienFX Tools x64 installation (resolved dynamically via %LOCALAPPDATA%)
         if (!m_lightFxModule) {
-            m_lightFxModule = LoadLibraryW(L"C:\\Users\\harsh\\AppData\\Local\\AlienFX Tools\\LightFX\\x64\\LightFX.dll");
+            std::wstring lfxLocal = GetLocalAppDataSubPath(L"AlienFX Tools\\LightFX\\x64\\LightFX.dll");
+            if (!lfxLocal.empty()) {
+                m_lightFxModule = LoadLibraryW(lfxLocal.c_str());
+            }
         }
 
         // 3. Official Alienware Command Center
@@ -761,39 +763,41 @@ std::wstring LedManager::GetProfileStoragePath() const {
 }
 
 bool LedManager::SaveCurrentProfile() {
-    m_savedProfile.color = LedColor(0, 180, 255);
-    m_savedProfile.brightness = 100;
-    m_savedProfile.effect = LedEffect::Static;
-    m_activeProfileName = L"Saved";
-
-    std::wstring path = GetProfileStoragePath();
-    if (path.empty()) return false;
-
-    int pos = static_cast<int>(path.find_last_of(L"\\"));
-    if (pos != std::wstring::npos) {
-        std::wstring dir = path.substr(0, pos);
-        CreateDirectoryW(dir.c_str(), nullptr);
+    HKEY hKey = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\PowerConfigurator\\SavedLedProfile", 0, nullptr,
+                        REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
+        DWORD r = m_savedProfile.color.red;
+        DWORD g = m_savedProfile.color.green;
+        DWORD b = m_savedProfile.color.blue;
+        DWORD br = static_cast<DWORD>(m_savedProfile.brightness);
+        DWORD eff = static_cast<DWORD>(m_savedProfile.effect);
+        RegSetValueExW(hKey, L"R", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&r), sizeof(r));
+        RegSetValueExW(hKey, L"G", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&g), sizeof(g));
+        RegSetValueExW(hKey, L"B", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&b), sizeof(b));
+        RegSetValueExW(hKey, L"Brightness", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&br), sizeof(br));
+        RegSetValueExW(hKey, L"Effect", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&eff), sizeof(eff));
+        RegCloseKey(hKey);
+        return true;
     }
-
-    HANDLE hFile = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
-                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hFile == INVALID_HANDLE_VALUE) return false;
-
-    std::string json = "{\"color\":{\"r\":0,\"g\":180,\"b\":255,\"w\":0},\"brightness\":100,\"effect\":\"Static\"}";
-    DWORD written;
-    WriteFile(hFile, json.c_str(), static_cast<DWORD>(json.size()), &written, nullptr);
-    CloseHandle(hFile);
-
-    return true;
+    return false;
 }
 
 bool LedManager::RestoreSavedProfile() {
-    std::wstring path = GetProfileStoragePath();
-    if (path.empty() || !PathFileExistsW(path.c_str())) {
-        m_savedProfile.color = LedColor(0, 180, 255);
-        m_savedProfile.brightness = 100;
-        m_savedProfile.effect = LedEffect::Static;
-        m_activeProfileName = L"Default Cyan/Blue";
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\PowerConfigurator\\SavedLedProfile", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+        DWORD r = 0, g = 180, b = 255, br = 100, eff = 0;
+        DWORD sz = sizeof(DWORD);
+        RegQueryValueExW(hKey, L"R", nullptr, nullptr, reinterpret_cast<BYTE*>(&r), &sz); sz = sizeof(DWORD);
+        RegQueryValueExW(hKey, L"G", nullptr, nullptr, reinterpret_cast<BYTE*>(&g), &sz); sz = sizeof(DWORD);
+        RegQueryValueExW(hKey, L"B", nullptr, nullptr, reinterpret_cast<BYTE*>(&b), &sz); sz = sizeof(DWORD);
+        RegQueryValueExW(hKey, L"Brightness", nullptr, nullptr, reinterpret_cast<BYTE*>(&br), &sz); sz = sizeof(DWORD);
+        RegQueryValueExW(hKey, L"Effect", nullptr, nullptr, reinterpret_cast<BYTE*>(&eff), &sz);
+        RegCloseKey(hKey);
+
+        m_savedProfile.color = LedColor(static_cast<BYTE>(r), static_cast<BYTE>(g), static_cast<BYTE>(b));
+        m_savedProfile.brightness = Clamp(static_cast<int>(br), 0, 100);
+        m_savedProfile.effect = (eff <= 15) ? static_cast<LedEffect>(eff) : LedEffect::Static;
+        m_activeProfileName = L"Saved Custom Profile";
         return true;
     }
 
@@ -894,11 +898,9 @@ std::vector<std::wstring> LedManager::FetchAlienFxToolsProfiles() {
 }
 
 bool LedManager::SyncAlienFxTools() {
-    // Check if AlienFX Tools CLI exists locally
-    const wchar_t* cliPath = L"C:\\Users\\harsh\\AppData\\Local\\AlienFX Tools\\alienfx-cli.exe";
-    bool cliInstalled = (GetFileAttributesW(cliPath) != INVALID_FILE_ATTRIBUTES);
+    std::wstring cliPath = GetLocalAppDataSubPath(L"AlienFX Tools\\alienfx-cli.exe");
+    bool cliInstalled = (!cliPath.empty() && GetFileAttributesW(cliPath.c_str()) != INVALID_FILE_ATTRIBUTES);
 
-    // Fetch device state & brightness from Alienfx_SDK registry
     HKEY hKey = nullptr;
     DWORD devBright = 255;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Alienfx_SDK", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
@@ -913,10 +915,10 @@ bool LedManager::SyncAlienFxTools() {
 }
 
 bool LedManager::RunAlienFxCli(const std::wstring& args) {
-    const wchar_t* cliPath = L"C:\\Users\\harsh\\AppData\\Local\\AlienFX Tools\\alienfx-cli.exe";
-    if (GetFileAttributesW(cliPath) == INVALID_FILE_ATTRIBUTES) return false;
+    std::wstring cliPath = GetLocalAppDataSubPath(L"AlienFX Tools\\alienfx-cli.exe");
+    if (cliPath.empty() || GetFileAttributesW(cliPath.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
 
-    std::wstring cmd = L"\"" + std::wstring(cliPath) + L"\" " + args;
+    std::wstring cmd = L"\"" + cliPath + L"\" " + args;
     std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
     cmdBuf.push_back(L'\0');
 

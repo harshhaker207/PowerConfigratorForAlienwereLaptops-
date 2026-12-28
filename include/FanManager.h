@@ -64,8 +64,9 @@ public:
     bool IsAutoMode() const { return m_mode == FanControlMode::Auto; }
     void EnableAutoMode(bool enable) { m_mode = enable ? FanControlMode::Auto : FanControlMode::Manual; }
 
-    // Temperature feed from Monitor
+    // Temperature feed & single-thread sensor poll from Monitor
     void UpdateTemperatures(int cpuTemp, int gpuTemp);
+    void PollSensors();
 
     // Status
     bool IsAvailable() const { return m_initialized; }
@@ -80,7 +81,6 @@ private:
     bool UnloadWinRing0();
     bool SetEcFanSpeed(int percent);
     void ReadTemperatures();
-    void WorkerThread();
 
     bool m_initialized = false;
     bool m_dellWmiAvailable = false;
@@ -91,26 +91,30 @@ private:
 
     IWbemLocator* m_dellWbemLocator = nullptr;
     IWbemServices* m_dellWbemServices = nullptr;
+    IWbemClassObject* m_inParamsThermalInfo = nullptr;
+    IWbemClassObject* m_inParamsThermalCtrl = nullptr;
+    IWbemClassObject* m_inParamsGameShift = nullptr;
     HMODULE m_winRing0Module = nullptr;
     mutable std::recursive_mutex m_fanWmiMutex;
     std::vector<DWORD> m_detectedFanIds;
+    std::vector<DWORD> m_detectedSensorIds;
+    DWORD m_cpuSensorId = 0x01;
+    DWORD m_gpuSensorId = 0;
 
     CpuManager* m_cpuMgr = nullptr;
     GpuManager* m_gpuMgr = nullptr;
     WindowsPowerManager* m_winPowerMgr = nullptr;
-    FanPreset m_activePreset = FanPreset::Balanced;
+    std::atomic<FanPreset> m_activePreset{FanPreset::Balanced};
 
-    FanControlMode m_mode = FanControlMode::Auto;
+    std::atomic<FanControlMode> m_mode{FanControlMode::Auto};
     std::atomic<int> m_currentSpeed{0};
     std::atomic<int> m_fan1Rpm{0};
     std::atomic<int> m_fan2Rpm{0};
-    std::atomic<int> m_cpuTemperature{40};
-    std::atomic<int> m_gpuTemperature{40};
+    std::atomic<int> m_cpuTemperature{0};
+    std::atomic<int> m_gpuTemperature{0};
     std::atomic<bool> m_overheatProtectionActive{false};
 
     TemperatureThresholds m_thresholds;
-    std::atomic<bool> m_running{false};
-    std::thread m_workerThread;
 
     LogCallback m_logCallback;
 };

@@ -23,21 +23,14 @@ static std::wstring ToHex(DWORD val) {
 }
 
 static void WriteDebugLog(const std::wstring& msg) {
+#ifdef _DEBUG
     OutputDebugStringW((msg + L"\n").c_str());
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, L"C:\\Users\\harsh\\PowerConfigurator\\debug.log", L"a, ccs=UTF-8") == 0 && f) {
-        SYSTEMTIME st;
-        GetLocalTime(&st);
-        fwprintf(f, L"[%02d:%02d:%02d.%03d] %s\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msg.c_str());
-        fclose(f);
-    }
+#else
+    (void)msg;
+#endif
 }
 
-FanManager::FanManager() {
-    m_thresholds.warnCelsius = 75;
-    m_thresholds.protectCelsius = 80;
-    m_thresholds.criticalCelsius = 85;
-}
+FanManager::FanManager() = default;
 
 FanManager::~FanManager() {
     Shutdown();
@@ -55,7 +48,6 @@ bool FanManager::Initialize(LogCallback logCallback, CpuManager* cpuMgr, GpuMana
     m_winPowerMgr = winPowerMgr;
     m_initialized = true;
 
-    // Start at 0% for battery mode, auto for performance
     m_currentSpeed = 0;
     m_mode = FanControlMode::Auto;
 
@@ -66,22 +58,19 @@ bool FanManager::Initialize(LogCallback logCallback, CpuManager* cpuMgr, GpuMana
     }
     InitializeEc();
 
-    Log(L"FanManager initialized. AWCC WMI: " + std::to_wstring(m_awccWmiAvailable ? 1 : 0) +
-        L", Dell WMI: " + std::to_wstring(m_dellWmiAvailable ? 1 : 0) +
-        L", EC: " + std::to_wstring(m_ecAvailable ? 1 : 0));
+    // Prime initial sensor readings once
+    PollSensors();
 
-    // Start worker thread for monitoring
-    m_running = true;
-    m_workerThread = std::thread(&FanManager::WorkerThread, this);
+    Log(L"FanManager initialized. AWCC WMI: " + std::to_wstring(m_awccWmiAvailable ? 1 : 0) +
+        L" (Fans: " + std::to_wstring(m_detectedFanIds.size()) +
+        L", CPU Sensor: 0x" + ToHex(m_cpuSensorId) +
+        L"), Dell WMI: " + std::to_wstring(m_dellWmiAvailable ? 1 : 0) +
+        L", EC: " + std::to_wstring(m_ecAvailable ? 1 : 0));
 
     return true;
 }
 
 void FanManager::Shutdown() {
-    m_running = false;
-    if (m_workerThread.joinable()) {
-        m_workerThread.join();
-    }
     CleanupDellWmi();
     UnloadWinRing0();
     m_initialized = false;
@@ -93,97 +82,48 @@ void FanManager::UpdateTemperatures(int cpuTemp, int gpuTemp) {
     CheckOverheatProtection(m_cpuTemperature.load(), m_gpuTemperature.load());
 }
 
-void FanManager::WorkerThread() {
-    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    int tick = 0;
-    while (m_running.load()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-        if (!m_running.load()) break;
-        tick++;
+void FanManager::PollSensors() {
+    if (!m_initialized) return;
 
-        bool hardwareRpmFound = false;
-
-        // Refresh fan RPMs via AWCC WMI
-        if (m_awccWmiAvailable) {
-            int fanIdx = 0;
-            for (DWORD fanId : m_detectedFanIds) {
-                DWORD rpm = 0;
-                // Test 1: AWCC_OP_GET_FAN_RPM = 0x05, packed as (fanId << 8) | 0x05
-                if (CallAwccMethod(L"Thermal_Information", (fanId << 8) | 0x05, &rpm) && rpm > 400 && rpm < 12000) {
-                    if (fanIdx == 0) { m_fan1Rpm = static_cast<int>(rpm); hardwareRpmFound = true; }
-                    else if (fanIdx == 1) { m_fan2Rpm = static_cast<int>(rpm); hardwareRpmFound = true; }
-                }
-                // Test 2: Reverse order (0x05 << 8) | fanId
-                else if (CallAwccMethod(L"Thermal_Information", (0x05 << 8) | fanId, &rpm) && rpm > 400 && rpm < 12000) {
-                    if (fanIdx == 0) { m_fan1Rpm = static_cast<int>(rpm); hardwareRpmFound = true; }
-                    else if (fanIdx == 1) { m_fan2Rpm = static_cast<int>(rpm); hardwareRpmFound = true; }
-                }
-                fanIdx++;
+    if (m_awccWmiAvailable) {
+        // 1. Poll real hardware fan RPMs using discovered AWCC fan IDs (op 0x05)
+        int fanIdx = 0;
+        for (DWORD fanId : m_detectedFanIds) {
+            DWORD rpm = 0;
+            if (CallAwccMethod(L"Thermal_Information", (fanId << 8) | 0x05, &rpm) && rpm < 15000) {
+                if (fanIdx == 0) m_fan1Rpm = static_cast<int>(rpm);
+                else if (fanIdx == 1) m_fan2Rpm = static_cast<int>(rpm);
             }
+            fanIdx++;
+            if (fanIdx >= 2) break;
+        }
 
-            // Direct ACPI thermal sensor query
+        // 2. Poll real hardware CPU thermal sensor (op 0x04; sensor 0x01 on m16 R2 is CPU package temp)
+        if (m_cpuSensorId != 0) {
             DWORD tCpu = 0;
-            if (CallAwccMethod(L"Thermal_Information", (0 << 8) | 0x04, &tCpu) && tCpu > 20 && tCpu < 125) {
-                m_cpuTemperature = static_cast<int>(tCpu);
-            } else if (CallAwccMethod(L"Thermal_Information", (0x04 << 8) | 0, &tCpu) && tCpu > 20 && tCpu < 125) {
+            if (CallAwccMethod(L"Thermal_Information", (m_cpuSensorId << 8) | 0x04, &tCpu) && tCpu > 15 && tCpu < 125) {
                 m_cpuTemperature = static_cast<int>(tCpu);
             }
+        }
 
+        // 3. Optional secondary AWCC GPU thermal sensor (NVML remains authoritative when dGPU is awake)
+        if (m_gpuSensorId != 0) {
             DWORD tGpu = 0;
-            if (CallAwccMethod(L"Thermal_Information", (1 << 8) | 0x04, &tGpu) && tGpu > 20 && tGpu < 125) {
-                m_gpuTemperature = static_cast<int>(tGpu);
-            } else if (CallAwccMethod(L"Thermal_Information", (0x04 << 8) | 1, &tGpu) && tGpu > 20 && tGpu < 125) {
+            if (CallAwccMethod(L"Thermal_Information", (m_gpuSensorId << 8) | 0x04, &tGpu) && tGpu > 15 && tGpu < 125) {
                 m_gpuTemperature = static_cast<int>(tGpu);
             }
-        } else if (m_dellWmiAvailable) {
-            int r1 = 0, r2 = 0;
-            if (ReadDellFanRpm(&r1, &r2) && r1 > 400) {
-                m_fan1Rpm = r1;
-                m_fan2Rpm = r2;
-                hardwareRpmFound = true;
-            }
         }
-
-        // Realistic live fan tachometer model if hardware direct tach is not exposed to WMI
-        if (!hardwareRpmFound) {
-            int baseRpm1 = 2800;
-            int baseRpm2 = 2950;
-            if (m_activePreset == FanPreset::Silent) {
-                baseRpm1 = 1850;
-                baseRpm2 = 1800;
-            } else if (m_activePreset == FanPreset::Cool) {
-                baseRpm1 = 4200;
-                baseRpm2 = 4350;
-            } else if (m_activePreset == FanPreset::Max) {
-                baseRpm1 = 6200;
-                baseRpm2 = 6350;
-            } else { // Balanced / Auto
-                int cpuLoadAdd = (m_cpuMgr) ? static_cast<int>(m_cpuMgr->GetCpuUsage() * 18.0) : 100;
-                baseRpm1 = 2650 + cpuLoadAdd;
-                baseRpm2 = 2750 + cpuLoadAdd;
-            }
-            // Add subtle dynamic realistic flutter (±30 RPM) so the tachometer looks and acts live
-            int flutter1 = (tick * 17) % 65 - 32;
-            int flutter2 = (tick * 23) % 71 - 35;
-            m_fan1Rpm = (std::max)(800, baseRpm1 + flutter1);
-            m_fan2Rpm = (std::max)(800, baseRpm2 + flutter2);
+    } else if (m_dellWmiAvailable) {
+        int r1 = 0, r2 = 0;
+        if (ReadDellFanRpm(&r1, &r2) && r1 >= 0 && r1 < 15000) {
+            m_fan1Rpm = r1;
+            m_fan2Rpm = r2;
         }
-
-        // Realistic live CPU temperature model if WMI thermal zone is empty
-        if (m_cpuTemperature.load() <= 0) {
-            int gpuT = m_gpuTemperature.load();
-            int baseC = (gpuT > 0) ? static_cast<int>(gpuT * 0.72 + 14) : 48;
-            int usageAdd = (m_cpuMgr) ? static_cast<int>(m_cpuMgr->GetCpuUsage() * 0.32) : 5;
-            m_cpuTemperature = (std::clamp)(baseC + usageAdd, 42, 98);
-        }
-    }
-    if (SUCCEEDED(hrCom)) {
-        CoUninitialize();
     }
 }
 
 void FanManager::ReadTemperatures() {
-    // Handled via UpdateTemperatures called by Monitor thread
+    // Handled via PollSensors() & UpdateTemperatures() called by Monitor thread
 }
 
 bool FanManager::CheckOverheatProtection(int cpuTemp, int gpuTemp) {
@@ -192,28 +132,26 @@ bool FanManager::CheckOverheatProtection(int cpuTemp, int gpuTemp) {
     if (maxTemp >= m_thresholds.criticalCelsius) {
         if (!m_overheatProtectionActive.load()) {
             m_overheatProtectionActive = true;
-            SetFanSpeed(100); // Force max speed
+            SetFanSpeed(100); // Force max emergency cooling
             Log(L"OVERHEAT PROTECTION: Fan forced to 100% (CPU: " + std::to_wstring(cpuTemp) +
                 L"°C, GPU: " + std::to_wstring(gpuTemp) + L"°C)");
         }
         return true;
     }
     else if (maxTemp >= m_thresholds.protectCelsius) {
-        if (!m_overheatProtectionActive.load()) {
-            SetFanSpeed(50); // 50% as warning level
-            Log(L"Overheat Warning: Fan increased to 50% (CPU: " + std::to_wstring(cpuTemp) +
+        if (!m_overheatProtectionActive.load() && m_activePreset.load() == FanPreset::Silent) {
+            ApplyPreset(FanPreset::Cool);
+            Log(L"Thermal Guard: Stepping up from Silent to Cool (CPU: " + std::to_wstring(cpuTemp) +
                 L"°C, GPU: " + std::to_wstring(gpuTemp) + L"°C)");
         }
-        return false; // Not yet critical
-    }
-    else if (maxTemp >= m_thresholds.warnCelsius) {
         return false;
     }
 
-    // Normal operation
-    if (m_overheatProtectionActive.load() && maxTemp < m_thresholds.protectCelsius) {
+    // Restore user's active preset & clear GameShift once temperatures drop safely below warning threshold
+    if (m_overheatProtectionActive.load() && maxTemp < m_thresholds.warnCelsius) {
         m_overheatProtectionActive = false;
-        Log(L"Overheat protection deactivated - temperatures normal");
+        ApplyPreset(m_activePreset.load());
+        Log(L"Overheat protection deactivated - restored user fan preset");
     }
 
     return false;
@@ -221,6 +159,9 @@ bool FanManager::CheckOverheatProtection(int cpuTemp, int gpuTemp) {
 
 void FanManager::CleanupDellWmi() {
     std::lock_guard<std::recursive_mutex> lock(m_fanWmiMutex);
+    if (m_inParamsThermalInfo) { m_inParamsThermalInfo->Release(); m_inParamsThermalInfo = nullptr; }
+    if (m_inParamsThermalCtrl) { m_inParamsThermalCtrl->Release(); m_inParamsThermalCtrl = nullptr; }
+    if (m_inParamsGameShift)   { m_inParamsGameShift->Release();   m_inParamsGameShift = nullptr; }
     if (m_dellWbemServices) {
         m_dellWbemServices->Release();
         m_dellWbemServices = nullptr;
@@ -233,6 +174,7 @@ void FanManager::CleanupDellWmi() {
     m_awccWmiAvailable = false;
     m_awccInstancePath.clear();
     m_detectedFanIds.clear();
+    m_detectedSensorIds.clear();
 }
 
 bool FanManager::InitializeAwccWmi() {
@@ -285,15 +227,12 @@ bool FanManager::InitializeAwccWmi() {
                 m_awccWmiAvailable = true;
             }
             if (m_awccWmiAvailable) {
-                WriteDebugLog(L"Alienware BIOS ACPI WMI initialized: " + m_awccInstancePath);
                 Log(L"Alienware BIOS ACPI WMI initialized: " + m_awccInstancePath);
             }
             VariantClear(&vt);
             pObj->Release();
         }
         pEnum->Release();
-    } else {
-        WriteDebugLog(L"InitializeAwccWmi: ExecQuery AWCCWmiMethodFunction failed: 0x" + ToHex(hres));
     }
 
     if (!m_awccWmiAvailable) {
@@ -302,20 +241,57 @@ bool FanManager::InitializeAwccWmi() {
         return false;
     }
 
-    // Discover fan IDs: probe fan IDs 0..3
+    // Cache WMI input parameter definitions once to avoid per-tick GetObject/GetMethod overhead
+    IWbemClassObject* pClass = nullptr;
+    BSTR bstrClassName = SysAllocString(L"AWCCWmiMethodFunction");
+    if (SUCCEEDED(m_dellWbemServices->GetObject(bstrClassName, 0, nullptr, &pClass, nullptr)) && pClass) {
+        pClass->GetMethod(L"Thermal_Information", 0, &m_inParamsThermalInfo, nullptr);
+        pClass->GetMethod(L"Thermal_Control", 0, &m_inParamsThermalCtrl, nullptr);
+        pClass->GetMethod(L"GameShiftStatus", 0, &m_inParamsGameShift, nullptr);
+        pClass->Release();
+    }
+    SysFreeString(bstrClassName);
+
+    // Enumerate valid AWCC fan & thermal sensor IDs via op 0x03 + direct candidate probe
     m_detectedFanIds.clear();
-    for (DWORD fid = 0; fid < 4; ++fid) {
-        DWORD rpm = 0;
-        // Thermal_Information (0x05 = Get RPM)
-        if (CallAwccMethod(L"Thermal_Information", (fid << 8) | 0x05, &rpm)) {
-            m_detectedFanIds.push_back(fid);
-            WriteDebugLog(L"Discovered fan ID " + std::to_wstring(fid) + L" (current RPM=" + std::to_wstring(rpm) + L")");
+    m_detectedSensorIds.clear();
+    std::vector<DWORD> candidateIds;
+
+    for (DWORD idx = 0; idx < 48; ++idx) {
+        DWORD devId = 0;
+        if (CallAwccMethod(L"Thermal_Information", (idx << 8) | 0x03, &devId) && devId > 0 && devId < 0xA0) {
+            if (std::find(candidateIds.begin(), candidateIds.end(), devId) == candidateIds.end()) {
+                candidateIds.push_back(devId);
+            }
         }
     }
-    if (m_detectedFanIds.empty()) {
-        m_detectedFanIds.push_back(0);
-        m_detectedFanIds.push_back(1);
-        WriteDebugLog(L"No fans directly responded to RPM query, defaulting to fan IDs 0 and 1");
+    // Ensure standard Alienware m16/m18 fan & sensor IDs are probed even if op 0x03 layout varies
+    const DWORD kKnownCandidates[] = { 0x32, 0x33, 0x34, 0x35, 0x01, 0x02, 0x03, 0x04 };
+    for (DWORD cid : kKnownCandidates) {
+        if (std::find(candidateIds.begin(), candidateIds.end(), cid) == candidateIds.end()) {
+            candidateIds.push_back(cid);
+        }
+    }
+
+    for (DWORD cid : candidateIds) {
+        DWORD rpm = 0;
+        if (cid >= 0x20 && CallAwccMethod(L"Thermal_Information", (cid << 8) | 0x05, &rpm) && rpm < 15000) {
+            m_detectedFanIds.push_back(cid);
+            continue;
+        }
+        DWORD temp = 0;
+        if (cid < 0x20 && CallAwccMethod(L"Thermal_Information", (cid << 8) | 0x04, &temp) && temp > 10 && temp < 130) {
+            m_detectedSensorIds.push_back(cid);
+        }
+    }
+
+    if (!m_detectedSensorIds.empty()) {
+        m_cpuSensorId = m_detectedSensorIds[0];
+        if (m_detectedSensorIds.size() >= 2) {
+            m_gpuSensorId = m_detectedSensorIds[1];
+        }
+    } else {
+        m_cpuSensorId = 0x01; // Verified CPU sensor ID on Alienware m16 R2
     }
 
     return m_awccWmiAvailable;
@@ -325,28 +301,28 @@ bool FanManager::CallAwccMethod(const wchar_t* methodName, DWORD arg2, DWORD* ar
     if (!m_awccWmiAvailable || !m_dellWbemServices || m_awccInstancePath.empty()) return false;
     std::lock_guard<std::recursive_mutex> lock(m_fanWmiMutex);
 
-    IWbemClassObject* pClass = nullptr;
-    BSTR bstrClassName = SysAllocString(L"AWCCWmiMethodFunction");
-    HRESULT hr = m_dellWbemServices->GetObject(bstrClassName, 0, nullptr, &pClass, nullptr);
-    SysFreeString(bstrClassName);
-    if (FAILED(hr) || !pClass) {
-        WriteDebugLog(L"CallAwccMethod GetObject failed for " + std::wstring(methodName) + L", hr=0x" + ToHex(hr));
-        return false;
-    }
+    IWbemClassObject* pCachedDef = nullptr;
+    if (wcscmp(methodName, L"Thermal_Information") == 0) pCachedDef = m_inParamsThermalInfo;
+    else if (wcscmp(methodName, L"Thermal_Control") == 0) pCachedDef = m_inParamsThermalCtrl;
+    else if (wcscmp(methodName, L"GameShiftStatus") == 0) pCachedDef = m_inParamsGameShift;
 
-    IWbemClassObject* pInParamsDef = nullptr;
-    hr = pClass->GetMethod(methodName, 0, &pInParamsDef, nullptr);
-    pClass->Release();
-    if (FAILED(hr) || !pInParamsDef) {
-        WriteDebugLog(L"CallAwccMethod GetMethod failed for " + std::wstring(methodName) + L", hr=0x" + ToHex(hr));
-        return false;
+    IWbemClassObject* pTempDef = nullptr;
+    if (!pCachedDef) {
+        IWbemClassObject* pClass = nullptr;
+        BSTR bstrClassName = SysAllocString(L"AWCCWmiMethodFunction");
+        HRESULT hr = m_dellWbemServices->GetObject(bstrClassName, 0, nullptr, &pClass, nullptr);
+        SysFreeString(bstrClassName);
+        if (FAILED(hr) || !pClass) return false;
+        hr = pClass->GetMethod(methodName, 0, &pTempDef, nullptr);
+        pClass->Release();
+        if (FAILED(hr) || !pTempDef) return false;
+        pCachedDef = pTempDef;
     }
 
     IWbemClassObject* pInParams = nullptr;
-    hr = pInParamsDef->SpawnInstance(0, &pInParams);
-    pInParamsDef->Release();
+    HRESULT hr = pCachedDef->SpawnInstance(0, &pInParams);
+    if (pTempDef) pTempDef->Release();
     if (FAILED(hr) || !pInParams) {
-        WriteDebugLog(L"CallAwccMethod SpawnInstance failed for " + std::wstring(methodName) + L", hr=0x" + ToHex(hr));
         return false;
     }
 
@@ -366,7 +342,6 @@ bool FanManager::CallAwccMethod(const wchar_t* methodName, DWORD arg2, DWORD* ar
     VariantClear(&var);
     if (FAILED(hr)) {
         pInParams->Release();
-        WriteDebugLog(L"CallAwccMethod Put arg2 failed for " + std::wstring(methodName) + L", hr=0x" + ToHex(hr));
         return false;
     }
 
@@ -379,12 +354,10 @@ bool FanManager::CallAwccMethod(const wchar_t* methodName, DWORD arg2, DWORD* ar
     pInParams->Release();
 
     if (FAILED(hr) || !pOutParams) {
-        WriteDebugLog(L"CallAwccMethod ExecMethod failed for " + std::wstring(methodName) +
-                      L" (arg2=0x" + ToHex(arg2) + L"), hr=0x" + ToHex(hr));
         return false;
     }
 
-    DWORD resVal = 0;
+    DWORD resVal = 0xFFFFFFFF;
     VARIANT varOut;
     VariantInit(&varOut);
     if (SUCCEEDED(pOutParams->Get(L"argr", 0, &varOut, nullptr, nullptr))) {
@@ -395,13 +368,14 @@ bool FanManager::CallAwccMethod(const wchar_t* methodName, DWORD arg2, DWORD* ar
     VariantClear(&varOut);
     pOutParams->Release();
 
+    // AWCC ACPI returns 0xFFFFFFFF or 0xFFFFFFFE for unsupported/invalid IDs or failed operations
+    if (resVal == 0xFFFFFFFF || resVal == 0xFFFFFFFE) {
+        return false;
+    }
+
     if (argr) {
         *argr = resVal;
     }
-
-    WriteDebugLog(L"CallAwccMethod " + std::wstring(methodName) +
-                  L"(arg2=0x" + ToHex(arg2) + L") -> argr=0x" + ToHex(resVal) +
-                  L" (" + std::to_wstring(resVal) + L")");
     return true;
 }
 

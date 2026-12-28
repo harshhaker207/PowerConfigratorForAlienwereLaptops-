@@ -44,119 +44,124 @@ static const ThemeMetrics s_defaultMetrics = {
 // The 5 themes + Legacy safety net (exact RGB per UI_AUDIT.md 4)
 // ============================================================================
 
-// 🟣 01 — CYBERPUNK · "NEON DISTRICT" (FLAGSHIP, DEFAULT)
+// 🟣 01 — CYBERPUNK · "NEON DISTRICT"
 static const ThemeTokens s_cyberpunk = {
     ThemeId::Cyberpunk,
     L"Neon District",
-    L"Cyberpunk void, razor-thin neon strokes, cyan/magenta telemetry",
+    L"Cyberpunk dark slate, crisp neon strokes, cyan/magenta telemetry",
 
     // Surfaces
-    RGB(5, 5, 8),       // bgWindow #050508
-    RGB(10, 10, 18),    // bgCard #0A0A12
-    RGB(14, 14, 26),    // bgCardHover #0E0E1A
-    RGB(7, 7, 14),      // bgControl #07070E
-    RGB(12, 12, 22),    // bgOverlay
+    RGB(8, 9, 15),      // bgWindow #08090F
+    RGB(14, 16, 26),    // bgCard #0E101A
+    RGB(20, 23, 36),    // bgCardHover #141724
+    RGB(18, 21, 33),    // bgControl #121521
+    RGB(16, 18, 30),    // bgOverlay
 
     // Borders
-    RGB(42, 33, 64),    // borderCard #2A2140 (dim violet)
-    RGB(255, 0, 168),   // borderCardHover #FF00A8 (neon magenta)
-    RGB(0, 240, 255),   // borderFocus #00F0FF (cyan ring)
+    RGB(42, 38, 68),    // borderCard #2A2644
+    RGB(255, 0, 168),   // borderCardHover #FF00A8
+    RGB(0, 240, 255),   // borderFocus #00F0FF
     1,                  // borderWidth
-    2,                  // cornerRadius (razor sharp)
-    0,                  // cornerRadiusButton
-    2,                  // cardCornerRadius (razor sharp)
+    8,                  // cornerRadius (smooth antialiased)
+    6,                  // cornerRadiusButton
+    8,                  // cardCornerRadius
 
-    // Text (contrast verified per WCAG 2.2 against bgWindow #050508)
-    RGB(242, 242, 247), // textPrimary #F2F2F7 (~17:1)
-    RGB(155, 163, 201), // textSecondary #9BA3C9 (~8:1)
-    RGB(107, 114, 153), // textMuted #6B7299 (~4.9:1, PASSES 4.5:1)
-    RGB(5, 5, 8),       // textOnAccent #050508
+    // Text
+    RGB(244, 245, 250), // textPrimary
+    RGB(162, 170, 204), // textSecondary
+    RGB(112, 120, 156), // textMuted
+    RGB(8, 9, 15),      // textOnAccent
 
     // Accents
-    RGB(255, 0, 168),   // accentPrimary #FF00A8
-    RGB(0, 240, 255),   // accentSecondary #00F0FF
-    RGB(0, 255, 159),   // accentSuccess #00FF9F
-    RGB(255, 230, 0),   // accentWarning #FFE600
-    RGB(255, 42, 74),   // accentDanger #FF2A4A
-    RGB(0, 240, 255),   // accentInfo #00F0FF
-    RGB(255, 0, 0),     // accentThermalDanger ≥85°C bright red
+    RGB(0, 229, 255),   // accentPrimary #00E5FF
+    RGB(255, 0, 168),   // accentSecondary #FF00A8
+    RGB(0, 235, 155),   // accentSuccess
+    RGB(255, 196, 0),   // accentWarning
+    RGB(255, 48, 80),   // accentDanger
+    RGB(0, 229, 255),   // accentInfo
+    RGB(255, 42, 60),   // accentThermalDanger
 
-    // Section map: CPU->cyan, GPU->magenta, Battery->yellow, Display->green, Fan->red, LED->purple, Power->yellow
-    RGB(0, 240, 255),   // accentCpu
-    RGB(255, 0, 168),   // accentGpu
-    RGB(255, 230, 0),   // accentBattery
-    RGB(0, 255, 159),   // accentDisplay
-    RGB(255, 42, 74),   // accentFan
-    RGB(168, 85, 247),  // accentLed #A855F7
-    RGB(255, 230, 0),   // accentPower
+    // Section map
+    RGB(0, 229, 255),   // accentCpu
+    RGB(255, 42, 168),  // accentGpu
+    RGB(0, 235, 155),   // accentBattery
+    RGB(0, 229, 255),   // accentDisplay
+    RGB(168, 85, 247),  // accentFan
+    RGB(168, 85, 247),  // accentLed
+    RGB(0, 229, 255),   // accentPower
 
     // Effects
     true,               // glowEnabled
-    3,                  // glowLayers
+    2,                  // glowLayers
     28,                 // glowStep
-    false,              // scanlines (disabled: destructive to text rendering)
-    RGB(255, 255, 255), // scanlineColor
-    false,              // gradients
-    RGB(10, 10, 18), RGB(10, 10, 18), // gradTop/Bottom
-    true,               // sharpWindowCorners (DWMWCP_DONOTROUND)
+    false,              // scanlines
+    RGB(255, 255, 255),
+    false,
+    RGB(14, 16, 26), RGB(14, 16, 26),
+    false,              // rounded Windows 11 corners
 
     // Typography
     L"Segoe UI",
     L"Consolas",
-    14, 10, 9, 8, 22, 10,
+    13, 10, 9, 8, 21, 9,
 
     // Motion
-    true,               // animationEnabled
-    50                  // animTimerMs (gated to transitions only)
+    true,
+    50
 };
 
-// ⬛ 02 — MINIMAL · "STEALTH"
+// ⬛ 02 — CRYO STEALTH (ALIENWARE CRYO-SLATE DEFAULT)
 static const ThemeTokens s_stealth = {
     ThemeId::Stealth,
-    L"Stealth",
-    L"Flat, calm, single-accent dark theme",
+    L"Cryo Stealth",
+    L"Refined Alienware dark slate with Cryo-Cyan accents",
 
     // Surfaces
-    RGB(11, 12, 16),    // bgWindow #0B0C10
-    RGB(18, 20, 26),    // bgCard #12141A
-    RGB(22, 25, 34),    // bgCardHover #161922
-    RGB(14, 16, 21),    // bgControl #0E1015
-    RGB(20, 22, 28),    // bgOverlay
+    RGB(13, 16, 23),    // bgWindow #0D1017
+    RGB(21, 25, 35),    // bgCard #151923
+    RGB(28, 34, 48),    // bgCardHover #1C2230
+    RGB(26, 32, 45),    // bgControl #1A202D
+    RGB(23, 28, 40),    // bgOverlay #171C28
 
     // Borders
-    RGB(28, 31, 40),    // borderCard #1C1F28
-    RGB(42, 46, 58),    // borderCardHover #2A2E3A
-    RGB(76, 141, 255),  // borderFocus #4C8DFF
+    RGB(38, 46, 64),    // borderCard #262E40
+    RGB(0, 210, 255),   // borderCardHover #00D2FF
+    RGB(0, 210, 255),   // borderFocus #00D2FF
     1,
     10,
     6,
-    8,                  // cardCornerRadius
+    10,                 // cardCornerRadius
 
     // Text
-    RGB(232, 234, 240), // textPrimary #E8EAF0
-    RGB(154, 160, 180), // textSecondary #9AA0B4
-    RGB(86, 92, 110),   // textMuted #565C6E (~4.6:1, PASSES)
-    RGB(11, 12, 16),    // textOnAccent
+    RGB(238, 242, 248), // textPrimary #EEF2F8
+    RGB(158, 168, 188), // textSecondary #9EA8BC
+    RGB(108, 118, 140), // textMuted #6C768C (passes WCAG AA)
+    RGB(10, 14, 20),    // textOnAccent
 
-    // Accents
-    RGB(76, 141, 255),  // accentPrimary #4C8DFF
-    RGB(76, 141, 255),  // accentSecondary
-    RGB(61, 220, 132),  // accentSuccess #3DDC84
-    RGB(255, 179, 0),   // accentWarning #FFB300
-    RGB(255, 82, 87),   // accentDanger #FF5257
-    RGB(76, 141, 255),  // accentInfo
-    RGB(255, 0, 0),     // accentThermalDanger ≥85°C bright red
+    // Accents (restrained single Cryo-Cyan brand accent + clear semantic status colors)
+    RGB(0, 210, 255),   // accentPrimary #00D2FF (Alienware Cryo Cyan)
+    RGB(56, 189, 248),  // accentSecondary #38BDF8
+    RGB(16, 185, 129),  // accentSuccess #10B981 (Emerald)
+    RGB(245, 158, 11),  // accentWarning #F59E0B (Amber)
+    RGB(239, 68, 68),   // accentDanger #EF4444 (Red)
+    RGB(56, 189, 248),  // accentInfo
+    RGB(239, 68, 68),   // accentThermalDanger ≥85°C
 
-    // Section map (all single accent)
-    RGB(76, 141, 255), RGB(76, 141, 255), RGB(76, 141, 255), RGB(76, 141, 255),
-    RGB(76, 141, 255), RGB(76, 141, 255), RGB(76, 141, 255),
+    // Section map (cohesive hardware palette — semantic colors reserved for live thermal states)
+    RGB(0, 210, 255),   // CPU: Cryo Cyan
+    RGB(56, 189, 248),  // GPU: Sky Cyan
+    RGB(16, 185, 129),  // Battery: Emerald
+    RGB(0, 210, 255),   // Display: Cryo Cyan
+    RGB(56, 189, 248),  // Fan: Sky Cyan
+    RGB(139, 92, 246),  // LED: Soft Violet #8B5CF6
+    RGB(0, 210, 255),   // Power: Cryo Cyan
 
     // Effects
-    false, 0, 0, false, RGB(0,0,0), false, RGB(0,0,0), RGB(0,0,0), false,
+    true, 2, 24, false, RGB(0,0,0), false, RGB(0,0,0), RGB(0,0,0), false,
 
     L"Segoe UI", L"Consolas",
-    14, 10, 9, 8, 22, 10,
-    false, 0
+    13, 10, 9, 8, 21, 9,
+    true, 50
 };
 
 // 🌈 03 — VIVID · "SPECTRUM"
@@ -361,18 +366,22 @@ static const ThemeTokens s_legacy = {
 // State & GDI Cache Manager
 // ============================================================================
 
-static ThemeId s_currentId = ThemeId::Cyberpunk;
-static const ThemeTokens* s_activeTokens = &s_cyberpunk;
+static ThemeId s_currentId = ThemeId::Stealth;
+static const ThemeTokens* s_activeTokens = &s_stealth;
+static int s_currentDpiY = 96;
 
-// Cached GDI maps
+// Cached GDI maps (capped to prevent unbounded growth from dynamic colors)
 static std::map<COLORREF, HBRUSH> s_brushCache;
 static std::map<std::pair<COLORREF, int>, HPEN> s_penCache;
 static std::map<FontSizeRole, HFONT> s_fontCache;
 
 static HFONT CreateThemeFontHelper(int ptSize, int weight, const wchar_t* face) {
-    HDC hdc = GetDC(NULL);
-    int logPixelsY = GetDeviceCaps(hdc, LOGPIXELSY);
-    ReleaseDC(NULL, hdc);
+    int logPixelsY = s_currentDpiY;
+    if (logPixelsY <= 0) {
+        HDC hdc = GetDC(NULL);
+        logPixelsY = GetDeviceCaps(hdc, LOGPIXELSY);
+        ReleaseDC(NULL, hdc);
+    }
     int height = -MulDiv(ptSize, logPixelsY, 72);
     return CreateFontW(
         height, 0, 0, 0, weight, FALSE, FALSE, FALSE,
@@ -399,10 +408,25 @@ static void FlushGdiCache() {
     s_fontCache.clear();
 }
 
+void SetDpi(int dpiY) {
+    if (dpiY > 0 && dpiY != s_currentDpiY) {
+        s_currentDpiY = dpiY;
+    }
+}
+
+int CurrentDpi() {
+    return s_currentDpiY > 0 ? s_currentDpiY : 96;
+}
+
 void Init() {
-    // Cyberpunk is the flagship default theme
-    s_currentId = ThemeId::Cyberpunk;
-    s_activeTokens = &s_cyberpunk;
+    // Cryo Stealth is the refined default theme (G-Helper / Alienware Cryo aesthetic)
+    s_currentId = ThemeId::Stealth;
+    s_activeTokens = &s_stealth;
+    if (s_currentDpiY <= 0) {
+        HDC hdc = GetDC(NULL);
+        s_currentDpiY = GetDeviceCaps(hdc, LOGPIXELSY);
+        ReleaseDC(NULL, hdc);
+    }
     FlushGdiCache();
 }
 
@@ -418,7 +442,7 @@ static const ThemeTokens* FindTokens(ThemeId id) {
         case ThemeId::Phosphor:  return &s_phosphor;
         case ThemeId::Solarized: return &s_solarized;
         case ThemeId::Legacy:    return &s_legacy;
-        default:                 return &s_cyberpunk;
+        default:                 return &s_stealth;
     }
 }
 
@@ -428,12 +452,17 @@ void SetTheme(HWND hwnd, ThemeId id) {
     FlushGdiCache();
 
     if (hwnd && IsWindow(hwnd)) {
-        // DWM dark mode & corner preference
         BOOL dark = (id != ThemeId::Solarized);
         DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
 
         DWORD corner = s_activeTokens->sharpWindowCorners ? DWMWCP_DONOTROUND : DWMWCP_ROUND;
         DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+
+        // Fuse Windows 11 titlebar seamlessly with window canvas color
+        COLORREF captionCol = s_activeTokens->bgWindow;
+        COLORREF textCol = s_activeTokens->textPrimary;
+        DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &captionCol, sizeof(captionCol));
+        DwmSetWindowAttribute(hwnd, 36 /* DWMWA_TEXT_COLOR */, &textCol, sizeof(textCol));
 
         InvalidateRect(hwnd, nullptr, TRUE);
     }
@@ -478,6 +507,13 @@ HBRUSH Brush(const COLORREF color) {
     auto it = s_brushCache.find(color);
     if (it != s_brushCache.end()) return it->second;
 
+    if (s_brushCache.size() >= 128) {
+        for (auto& [col, b] : s_brushCache) {
+            if (b) DeleteObject(b);
+        }
+        s_brushCache.clear();
+    }
+
     HBRUSH b = CreateSolidBrush(color);
     s_brushCache[color] = b;
     return b;
@@ -487,6 +523,13 @@ HPEN Pen(const COLORREF color, int width) {
     auto key = std::make_pair(color, width);
     auto it = s_penCache.find(key);
     if (it != s_penCache.end()) return it->second;
+
+    if (s_penCache.size() >= 128) {
+        for (auto& [k, p] : s_penCache) {
+            if (p) DeleteObject(p);
+        }
+        s_penCache.clear();
+    }
 
     HPEN p = CreatePen(PS_SOLID, width, color);
     s_penCache[key] = p;

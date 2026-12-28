@@ -206,6 +206,7 @@ bool CpuManager::InitializePdh() {
 }
 
 void CpuManager::CleanupPdh() {
+    std::lock_guard<std::mutex> lock(m_pdhMutex);
     if (m_pdhQuery) {
         PdhCloseQuery(m_pdhQuery);
         m_pdhQuery = nullptr;
@@ -214,7 +215,8 @@ void CpuManager::CleanupPdh() {
 }
 
 double CpuManager::GetCpuUsage() const {
-    if (!m_pdhInitialized) return 0.0;
+    std::lock_guard<std::mutex> lock(m_pdhMutex);
+    if (!m_pdhInitialized || !m_pdhQuery) return 0.0;
 
     PDH_FMT_COUNTERVALUE value{};
     PDH_STATUS status = PdhCollectQueryData(m_pdhQuery);
@@ -227,7 +229,7 @@ double CpuManager::GetCpuUsage() const {
 }
 
 bool CpuManager::UpdateMetrics(SystemMetrics& metrics) {
-    // CPU Usage via PDH
+    // CPU Usage via thread-safe PDH
     metrics.cpuUsagePercent = GetCpuUsage();
 
     // Fast, zero-overhead CPU Frequency query via CallNtPowerInformation (powrprof)
@@ -250,29 +252,36 @@ bool CpuManager::UpdateMetrics(SystemMetrics& metrics) {
         }
     }
 
-    // Temperature and other metrics via WMI
+    // Temperature and fallback metrics via WMI (circuit-broken if unsupported on this platform)
     if (m_wmiInitialized) {
         std::vector<std::map<std::wstring, std::wstring>> results;
 
-        // 1. CPU Temperature via ROOT\WMI: MSAcpi_ThermalZoneTemperature
-        if (QueryRootWmi(L"SELECT CurrentTemperature FROM MSAcpi_ThermalZoneTemperature", results)) {
-            for (const auto& row : results) {
-                auto it = row.find(L"CurrentTemperature");
-                if (it != row.end()) {
-                    // WMI returns temperature in tenths of Kelvin
-                    double tempK = _wtof(it->second.c_str()) / 10.0;
-                    double tempC = tempK - 273.15;
-                    if (tempC > 0.0 && tempC < 130.0) {
-                        metrics.cpuTemperatureC = tempC;
-                        break;
+        // 1. CPU Temperature via ROOT\WMI: MSAcpi_ThermalZoneTemperature (circuit-breaks if absent)
+        if (m_acpiThermalSupported) {
+            bool found = false;
+            if (QueryRootWmi(L"SELECT CurrentTemperature FROM MSAcpi_ThermalZoneTemperature", results)) {
+                for (const auto& row : results) {
+                    auto it = row.find(L"CurrentTemperature");
+                    if (it != row.end()) {
+                        double tempK = _wtof(it->second.c_str()) / 10.0;
+                        double tempC = tempK - 273.15;
+                        if (tempC > 0.0 && tempC < 130.0) {
+                            metrics.cpuTemperatureC = tempC;
+                            found = true;
+                            break;
+                        }
                     }
                 }
             }
+            if (!found) {
+                m_acpiThermalSupported = false; // Avoid repeating unsupported WMI RPCs every second
+            }
         }
 
-        // 2. Fallback: Try Win32_TemperatureProbe in ROOT\CIMV2
-        if (metrics.cpuTemperatureC == 0.0) {
+        // 2. Fallback: Win32_TemperatureProbe in ROOT\CIMV2 (circuit-breaks if absent)
+        if (metrics.cpuTemperatureC == 0.0 && m_tempProbeSupported) {
             results.clear();
+            bool found = false;
             if (QueryWmi(L"SELECT CurrentReading FROM Win32_TemperatureProbe", results)) {
                 for (const auto& row : results) {
                     auto it = row.find(L"CurrentReading");
@@ -280,10 +289,14 @@ bool CpuManager::UpdateMetrics(SystemMetrics& metrics) {
                         double tempC = _wtof(it->second.c_str()) / 10.0;
                         if (tempC > 0.0 && tempC < 130.0) {
                             metrics.cpuTemperatureC = tempC;
+                            found = true;
                             break;
                         }
                     }
                 }
+            }
+            if (!found) {
+                m_tempProbeSupported = false;
             }
         }
 

@@ -42,9 +42,12 @@ private:
     bool m_wmiInitialized = false;
 
     // PDH
+    mutable std::mutex m_pdhMutex;
     PDH_HQUERY m_pdhQuery = nullptr;
     PDH_HCOUNTER m_pdhCounterTotal = nullptr;
     bool m_pdhInitialized = false;
+    bool m_acpiThermalSupported = true;
+    bool m_tempProbeSupported = true;
 
     std::string m_cpuName;
     LogCallback m_logCallback;
