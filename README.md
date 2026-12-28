@@ -1,14 +1,30 @@
 # Power Configurator ⚡
-### Lightweight Hardware & Power Tuning Suite for Alienware Laptops
+### Lightweight Hardware & Power Tuning Suite for Alienware & Windows Gaming Laptops / PCs
 
+[![Latest Release](https://img.shields.io/github/v/release/harshhaker207/PowerConfigratorForAlienwereLaptops-?style=flat-square&label=Download%20.EXE&color=00E5FF)](https://github.com/harshhaker207/PowerConfigratorForAlienwereLaptops-/releases/latest)
 ![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C?style=flat-square&logo=c%2B%2B)
-![Platform](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D6?style=flat-square&logo=windows)
+![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D6?style=flat-square&logo=windows)
+![Portable](https://img.shields.io/badge/Portable-Zero%20Dependencies%20%28Static%20%2FMT%29-00C853?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)
-![Build](https://img.shields.io/badge/Build-CMake%203.20%2B%20%7C%20MSVC-blueviolet?style=flat-square)
 ![Footprint](https://img.shields.io/badge/RAM%20Idle-%3C%2035%20MB-success?style=flat-square)
 ![CPU](https://img.shields.io/badge/CPU%20Idle-0%25-brightgreen?style=flat-square)
 
-**Power Configurator** is a native Win32 C++17 utility designed as a zero-bloat, instantaneous alternative to Alienware Command Center (AWCC) and Dell Power Manager. Built specifically for Alienware m16 R2 and compatible gaming laptops, it delivers hardware power tuning, dynamic cooling controls, per-key AlienFX lighting with live audio visualizer and screen ambilight, and real-time telemetry — with 0% idle CPU and no background telemetry services.
+**Power Configurator** is a standalone, single-file native Win32 C++17 utility designed as a zero-bloat, instantaneous alternative to Alienware Command Center (AWCC) and Dell Power Manager. Statically compiled with zero external runtime requirements, it runs out-of-the-box on **Alienware laptops/desktops, Dell G-Series systems, and general Windows 10 / 11 x64 PCs** — auto-detecting your system model, GPU power limits, display refresh rates, cooling sensors, and AlienFX RGB zones.
+
+---
+
+## 📥 Download Portable `.exe` (No Installation Required)
+
+Grab the standalone executable directly from **[GitHub Releases](https://github.com/harshhaker207/PowerConfigratorForAlienwereLaptops-/releases/latest)**:
+
+* **[⬇️ Download `PowerConfigurator.exe` (Direct Single-File Executable)](https://github.com/harshhaker207/PowerConfigratorForAlienwereLaptops-/releases/latest/download/PowerConfigurator.exe)** — Drop anywhere and double-click to run!
+* **[📦 Download `PowerConfigurator-Portable-Win64.zip` (Portable Bundle)](https://github.com/harshhaker207/PowerConfigratorForAlienwereLaptops-/releases/latest/download/PowerConfigurator-Portable-Win64.zip)** — Includes `PowerConfigurator.exe` + `README.md`.
+
+### 💻 Multi-System Compatibility
+* **Zero Redistributables Needed**: Statically linked (`/MT`) — works on fresh Windows 10 & Windows 11 (x64) installs **without** Visual C++ Redistributable, .NET, WebView2, or CUDA installed.
+* **Alienware & Dell G-Series (m16 / m18 / x14 / x16 / Aurora / G15 / G16)**: Full support for AWCC WMI thermal/fan curves, dual-fan RPM tachometers, CPU/GPU power tuning, Advanced Optimus, and AlienFX RGB (via system `LightFX.dll` or direct USB-HID).
+* **Any NVIDIA RTX / GTX Windows Laptop or Desktop**: Auto-detects GPU model and hardware min/max wattage bounds via dynamic NVML (`nvml.dll` from NVIDIA Display Driver), CPU PL1 / frequency limits, Windows Power Plans, auto-detected display refresh rates (60 Hz – 360 Hz+), and floating Mini-HUD telemetry.
+* **AMD / Intel-Only Windows Laptops**: Automatically disables NVIDIA/AlienFX-specific modules gracefully while providing CPU power profile management, dynamic refresh-rate switching, battery telemetry, and auto AC/Battery profile switching.
 
 ---
 
@@ -83,10 +99,10 @@ High-performance 30+ FPS hardware lighting with low latency:
 > **Note**: Administrator privileges are required to adjust hardware PL1 limits, NVML GPU wattage, and low-level power plans.
 
 ### Quick Start
-1. Download or compile the latest release.
-2. Ensure `LightFX.dll` is present in the same folder as `PowerConfigurator.exe`.
-3. Right-click **`update_and_run.bat`** &rarr; **Run as administrator** (or double-click it; it will automatically request elevation via UAC).
-4. Power Configurator will start, detect your hardware, and display live telemetry.
+1. Download **`PowerConfigurator.exe`** (or extract `PowerConfigurator-Portable-Win64.zip`) from **[GitHub Releases](https://github.com/harshhaker207/PowerConfigratorForAlienwereLaptops-/releases/latest)**.
+2. Double-click **`PowerConfigurator.exe`** — its built-in UAC manifest automatically prompts for Administrator elevation (no installer or batch script required).
+3. *(Optional for AlienFX RGB via Dell SDK)*: Power Configurator automatically discovers `LightFX.dll` from AlienFX-Tools (`%LOCALAPPDATA%\AlienFX Tools\...`), AWCC (`C:\Program Files\Dell\...`), or the same folder as `PowerConfigurator.exe`, and falls back to direct USB-HID or non-RGB mode on other PCs.
+4. Power Configurator launches immediately, detects your hardware model, GPU wattage limits, and panel refresh rates, and displays live telemetry.
 
 ### Using the App
 * **Switching Modes**: Click the **Battery Saver** or **Performance Mode** pill at the top.

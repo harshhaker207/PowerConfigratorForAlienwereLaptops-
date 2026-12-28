@@ -1,0 +1,49 @@
+name: Build & Release Portable EXE
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (Static Win64 Portable)
+        run: cmake -B build -A x64
+
+      - name: Build Release EXE
+        run: cmake --build build --config Release
+
+      - name: Package Portable Distribution
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/PowerConfigurator | Out-Null
+          Copy-Item build/bin/Release/PowerConfigurator.exe dist/PowerConfigurator.exe -Force
+          Copy-Item build/bin/Release/PowerConfigurator.exe dist/PowerConfigurator/PowerConfigurator.exe -Force
+          Copy-Item README.md dist/PowerConfigurator/README.md -Force
+          Compress-Archive -Path dist/PowerConfigurator/* -DestinationPath dist/PowerConfigurator-Portable-Win64.zip -Force
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PowerConfigurator-Portable-Win64
+          path: |
+            dist/PowerConfigurator.exe
+            dist/PowerConfigurator-Portable-Win64.zip
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/PowerConfigurator.exe
+            dist/PowerConfigurator-Portable-Win64.zip
+          generate_release_notes: true

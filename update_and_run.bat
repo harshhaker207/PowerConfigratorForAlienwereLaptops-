@@ -1,9 +1,12 @@
 @echo off
+setlocal
+set "APP_DIR=%~dp0"
+
 :: Self-elevate to Administrator if not already elevated
 net session >nul 2>&1
 if %errorlevel% neq 0 (
     echo Requesting Administrator privileges...
-    powershell -Command "Start-Process '%~f0' -Verb RunAs"
+    powershell -NoProfile -Command "Start-Process '%~f0' -Verb RunAs"
     exit /b
 )
 
@@ -15,17 +18,17 @@ echo Stopping running instances...
 taskkill /f /im PowerConfigurator.exe >nul 2>&1
 timeout /t 1 /nobreak >nul
 
-echo Copying latest compiled binary...
-copy /y "C:\Users\harsh\PowerConfigurator\build\bin\Release\PowerConfigurator.exe" "C:\Users\harsh\PowerConfigurator\PowerConfigurator.exe"
+if exist "%APP_DIR%build\bin\Release\PowerConfigurator.exe" (
+    echo Copying latest compiled binary...
+    copy /y "%APP_DIR%build\bin\Release\PowerConfigurator.exe" "%APP_DIR%PowerConfigurator.exe" >nul
+)
 
-echo Copying LightFX.dll hardware driver...
-if exist "C:\Users\harsh\AppData\Local\AlienFX Tools\LightFX\x64\LightFX.dll" (
-    copy /y "C:\Users\harsh\AppData\Local\AlienFX Tools\LightFX\x64\LightFX.dll" "C:\Users\harsh\PowerConfigurator\LightFX.dll" >nul
-    copy /y "C:\Users\harsh\AppData\Local\AlienFX Tools\LightFX\x64\LightFX.dll" "C:\Users\harsh\PowerConfigurator\build\bin\Release\LightFX.dll" >nul
+if exist "%LOCALAPPDATA%\AlienFX Tools\LightFX\x64\LightFX.dll" (
+    echo Syncing local LightFX.dll hardware driver...
+    copy /y "%LOCALAPPDATA%\AlienFX Tools\LightFX\x64\LightFX.dll" "%APP_DIR%LightFX.dll" >nul
 )
 
 echo Starting PowerConfigurator...
-start "" "C:\Users\harsh\PowerConfigurator\PowerConfigurator.exe"
-
-echo Update complete!
-timeout /t 2 >nul
+start "" "%APP_DIR%PowerConfigurator.exe"
+echo Done!
+timeout /t 1 >nul

@@ -613,6 +613,9 @@ private:
     std::wstring m_gpuModeText;
     std::wstring m_fanStatusText;
     std::wstring m_ledStatusText;
+    std::wstring m_systemModelName;
+    std::wstring m_systemModelUpper;
+    std::wstring m_gpuCardTitle;
 
     // Current values for display
     int m_currentCpuWatts = 45;

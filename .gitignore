@@ -3,6 +3,7 @@ build/
 bin/
 obj/
 out/
+dist/
 
 # Visual Studio & IDE artifacts
 .vs/

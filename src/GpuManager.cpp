@@ -26,6 +26,7 @@ bool GpuManager::LoadNvmlFunctions() {
     m_nvmlDeviceGetClockInfo = reinterpret_cast<NvmlDeviceGetClockInfoFn>(GetProcAddress(m_nvmlModule, "nvmlDeviceGetClockInfo"));
     m_nvmlDeviceGetPowerUsage = reinterpret_cast<NvmlDeviceGetPowerUsageFn>(GetProcAddress(m_nvmlModule, "nvmlDeviceGetPowerUsage"));
     m_nvmlDeviceGetPowerManagementLimit = reinterpret_cast<NvmlDeviceGetPowerManagementLimitFn>(GetProcAddress(m_nvmlModule, "nvmlDeviceGetPowerManagementLimit"));
+    m_nvmlDeviceGetPowerManagementLimitConstraints = reinterpret_cast<NvmlDeviceGetPowerManagementLimitConstraintsFn>(GetProcAddress(m_nvmlModule, "nvmlDeviceGetPowerManagementLimitConstraints"));
     m_nvmlDeviceSetPowerManagementLimit = reinterpret_cast<NvmlDeviceSetPowerManagementLimitFn>(GetProcAddress(m_nvmlModule, "nvmlDeviceSetPowerManagementLimit"));
     m_nvmlDeviceGetUtilizationRates = reinterpret_cast<NvmlDeviceGetUtilizationRatesFn>(GetProcAddress(m_nvmlModule, "nvmlDeviceGetUtilizationRates"));
 
@@ -59,6 +60,7 @@ void GpuManager::UnloadNvmlFunctions() {
     m_nvmlDeviceGetClockInfo = nullptr;
     m_nvmlDeviceGetPowerUsage = nullptr;
     m_nvmlDeviceGetPowerManagementLimit = nullptr;
+    m_nvmlDeviceGetPowerManagementLimitConstraints = nullptr;
     m_nvmlDeviceSetPowerManagementLimit = nullptr;
     m_nvmlDeviceGetUtilizationRates = nullptr;
 #endif
@@ -152,8 +154,37 @@ bool GpuManager::GetPowerLimitMw(unsigned int* powerLimitMw) const {
     }
     return true;
 #else
+    (void)powerLimitMw;
     return false;
 #endif
+}
+
+bool GpuManager::GetPowerLimitConstraintsMw(unsigned int* minLimitMw, unsigned int* maxLimitMw) const {
+#ifdef HAVE_NVML
+    if (!m_available || !m_deviceHandle || !m_nvmlDeviceGetPowerManagementLimitConstraints || !minLimitMw || !maxLimitMw) {
+        return false;
+    }
+    return m_nvmlDeviceGetPowerManagementLimitConstraints(m_deviceHandle, minLimitMw, maxLimitMw) == NVML_SUCCESS;
+#else
+    (void)minLimitMw;
+    (void)maxLimitMw;
+    return false;
+#endif
+}
+
+std::wstring GpuManager::GetShortDeviceTitle() const {
+    if (!m_available || m_deviceName.empty()) return L"GRAPHICS GPU";
+    std::wstring w = StringToWString(m_deviceName);
+    // Strip verbose prefixes like "NVIDIA GeForce " so "RTX 4060 Laptop GPU" fits cleanly in card header
+    const std::wstring prefixes[] = { L"NVIDIA GeForce ", L"NVIDIA " };
+    for (const auto& p : prefixes) {
+        if (w.find(p) == 0) {
+            w = w.substr(p.size());
+            break;
+        }
+    }
+    std::transform(w.begin(), w.end(), w.begin(), ::towupper);
+    return w;
 }
 
 bool GpuManager::UpdateMetrics(SystemMetrics& metrics) {
@@ -178,12 +209,11 @@ bool GpuManager::UpdateMetrics(SystemMetrics& metrics) {
     unsigned int powerMw = 0;
     if (m_nvmlDeviceGetPowerUsage(m_deviceHandle, &powerMw) == NVML_SUCCESS) {
         double w = powerMw / 1000.0;
-        // Sanity guard for mobile GPU telemetry (RTX 4060 laptop cannot physically exceed 140W-175W)
-        if (w > 250.0) {
-            w /= 10.0; // Scaled reporting: driver returned deciwatts / 10x mW
+        if (w > 1000.0) {
+            w /= 10.0; // Guard for drivers reporting scaled deciwatts
         }
-        if (w > 200.0) {
-            w = 200.0;
+        if (w > 800.0) {
+            w = 800.0;
         }
         metrics.gpuPowerDrawW = w;
     }

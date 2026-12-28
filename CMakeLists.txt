@@ -1,19 +1,31 @@
 cmake_minimum_required(VERSION 3.20)
-project(PowerConfigurator VERSION 1.0.0 LANGUAGES CXX)
+cmake_policy(SET CMP0091 NEW)
+project(PowerConfigurator VERSION 1.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Static MSVC runtime (/MT) so the single .exe runs on ANY Windows 10/11 PC
+# with zero Visual C++ Redistributable DLL dependencies!
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
 # MSVC-specific settings
 if(MSVC)
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /W4 /WX- /MP /EHsc /MD /O2 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /utf-8")
+    foreach(flag_var
+        CMAKE_CXX_FLAGS CMAKE_CXX_FLAGS_DEBUG CMAKE_CXX_FLAGS_RELEASE
+        CMAKE_CXX_FLAGS_MINSIZEREL CMAKE_CXX_FLAGS_RELWITHDEBINFO)
+        if(${flag_var} MATCHES "/MD")
+            string(REGEX REPLACE "/MD" "/MT" ${flag_var} "${${flag_var}}")
+        endif()
+    endforeach()
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /W4 /WX- /MP /EHsc /O2 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /utf-8")
     add_compile_options(/permissive-)
 else()
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra -Wpedantic -O2 -s")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra -Wpedantic -O2 -s -static")
 endif()
 
-# Windows SDK and libraries - system libraries don't need find_library
+# Windows SDK system libraries (present on every Windows 10/11 installation)
 set(POWRPROF powrprof)
 set(USER32 user32)
 set(GDI32 gdi32)
@@ -27,20 +39,19 @@ set(SETUPAPI setupapi)
 set(COMDLG32 comdlg32)
 set(DWMAPI dwmapi)
 set(UXTHEME uxtheme)
-find_library(NVML nvml)
 
-# NVML paths
-set(NVML_INCLUDE_DIR "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.8/include" CACHE PATH "NVML include directory")
-set(NVML_LIBRARY "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.8/lib/x64/nvml.lib" CACHE FILEPATH "NVML library")
-
-if(EXISTS "${NVML_INCLUDE_DIR}/nvml.h" AND EXISTS "${NVML_LIBRARY}")
-    message(STATUS "NVML found: ${NVML_INCLUDE_DIR}")
+# NVML is loaded dynamically at runtime via LoadLibraryW("nvml.dll") so systems
+# without NVIDIA drivers still launch cleanly, and builders don't need CUDA SDK installed.
+set(NVML_INCLUDE_DIR "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.8/include" CACHE PATH "Optional NVML include directory")
+if(EXISTS "${NVML_INCLUDE_DIR}/nvml.h")
+    message(STATUS "NVML SDK header found: ${NVML_INCLUDE_DIR}")
     include_directories(${NVML_INCLUDE_DIR})
-    set(HAVE_NVML 1)
+    set(HAS_EXTERNAL_NVML_H 1)
 else()
-    message(WARNING "NVML not found - GPU power control will be disabled")
-    set(HAVE_NVML 0)
+    message(STATUS "Using built-in self-contained NVML ABI declarations (runtime dynamic nvml.dll)")
+    set(HAS_EXTERNAL_NVML_H 0)
 endif()
+set(HAVE_NVML 1)
 
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 
@@ -83,8 +94,10 @@ target_link_libraries(PowerConfigurator
 )
 
 if(HAVE_NVML)
-    target_link_libraries(PowerConfigurator ${NVML_LIBRARY})
     target_compile_definitions(PowerConfigurator PRIVATE HAVE_NVML)
+    if(HAS_EXTERNAL_NVML_H)
+        target_compile_definitions(PowerConfigurator PRIVATE HAS_EXTERNAL_NVML_H)
+    endif()
 endif()
 
 # Manifest configuration

@@ -15,7 +15,26 @@
 #include <algorithm>
 
 #ifdef HAVE_NVML
+#ifdef HAS_EXTERNAL_NVML_H
 #include <nvml.h>
+#else
+// Self-contained NVML C ABI types for dynamic LoadLibraryW("nvml.dll") portability
+typedef struct nvmlDevice_st* nvmlDevice_t;
+typedef enum nvmlReturn_enum {
+    NVML_SUCCESS = 0
+} nvmlReturn_t;
+typedef enum nvmlTemperatureSensors_enum {
+    NVML_TEMPERATURE_GPU = 0
+} nvmlTemperatureSensors_t;
+typedef enum nvmlClockType_enum {
+    NVML_CLOCK_GRAPHICS = 0
+} nvmlClockType_t;
+typedef struct nvmlUtilization_st {
+    unsigned int gpu;
+    unsigned int memory;
+} nvmlUtilization_t;
+#define NVML_DEVICE_NAME_BUFFER_SIZE 64
+#endif
 #endif
 
 // ============================================================================
@@ -333,6 +352,34 @@ inline bool IsAdmin() {
         FreeSid(adminGroup);
     }
     return isAdmin != FALSE;
+}
+
+// Auto-detect SMBIOS system model name across Alienware, Dell, ROG, Legion, and generic Windows PCs
+inline std::wstring DetectSystemModelName() {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\BIOS", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+        wchar_t prod[128] = { 0 };
+        DWORD sz = sizeof(prod) - sizeof(wchar_t);
+        DWORD type = 0;
+        if (RegQueryValueExW(hKey, L"SystemProductName", nullptr, &type, reinterpret_cast<LPBYTE>(prod), &sz) == ERROR_SUCCESS &&
+            (type == REG_SZ || type == REG_EXPAND_SZ)) {
+            std::wstring name(prod);
+            // Trim whitespace
+            while (!name.empty() && (name.back() == L' ' || name.back() == L'\t' || name.back() == L'\r' || name.back() == L'\n')) name.pop_back();
+            size_t first = name.find_first_not_of(L" \t");
+            if (first != std::wstring::npos) name = name.substr(first);
+
+            if (!name.empty() &&
+                name != L"System Product Name" &&
+                name != L"To Be Filled By O.E.M." &&
+                name != L"Default string") {
+                RegCloseKey(hKey);
+                return name;
+            }
+        }
+        RegCloseKey(hKey);
+    }
+    return L"Windows Hardware PC";
 }
 
 // ============================================================================

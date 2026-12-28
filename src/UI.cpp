@@ -170,6 +170,31 @@ bool UI::Initialize(HINSTANCE hInstance, int nCmdShow,
     Theme::Init();
     LoadPreWindowSettings(); // Pre-load theme & compact mode before window/font creation
 
+    m_systemModelName = DetectSystemModelName();
+    m_systemModelUpper = m_systemModelName;
+    std::transform(m_systemModelUpper.begin(), m_systemModelUpper.end(), m_systemModelUpper.begin(), ::towupper);
+    m_gpuCardTitle = (m_gpuMgr && m_gpuMgr->IsAvailable()) ? m_gpuMgr->GetShortDeviceTitle() : L"GRAPHICS GPU";
+
+    // Auto-adapt default Performance GPU limit & Refresh Rate to the host machine's actual hardware capabilities!
+    if (m_powerMgr) {
+        if (m_gpuMgr && m_gpuMgr->IsAvailable()) {
+            unsigned int minMw = 0, maxMw = 0, curMw = 0;
+            if (m_gpuMgr->GetPowerLimitConstraintsMw(&minMw, &maxMw) && maxMw >= 35000 && maxMw <= 600000) {
+                m_powerMgr->GetPerformanceProfileMutable().gpuPowerLimitMw = static_cast<int>(maxMw);
+            } else if (m_gpuMgr->GetPowerLimitMw(&curMw) && curMw >= 35000) {
+                m_powerMgr->GetPerformanceProfileMutable().gpuPowerLimitMw = static_cast<int>(curMw);
+            }
+        }
+        if (m_displayMgr) {
+            int dw = 1920, dh = 1080;
+            m_displayMgr->GetCurrentResolution(&dw, &dh);
+            int maxHz = m_displayMgr->GetMaxSupportedRefreshRate(dw, dh);
+            int minHz = m_displayMgr->GetMinSupportedRefreshRate(dw, dh);
+            if (maxHz > 0) m_powerMgr->GetPerformanceProfileMutable().refreshRateHz = maxHz;
+            if (minHz > 0) m_powerMgr->GetBatteryProfileMutable().refreshRateHz = minHz;
+        }
+    }
+
     const auto& tokens = Theme::Tokens();
     m_customLedColor = RGB(0, 180, 255);
     m_customSecColor = tokens.accentSecondary;
@@ -1112,10 +1137,11 @@ bool UI::CreateMainWindow(HINSTANCE hInstance, int nCmdShow) {
     int posX = workArea.left + (std::max)(0, (screenW - winW) / 2);
     int posY = workArea.top + (std::max)(0, (screenH - winH) / 2);
 
+    std::wstring winTitle = L"Power Configurator \u2014 " + m_systemModelName;
     m_hwnd = CreateWindowExW(
         exStyle,
         L"PowerConfiguratorWindow",
-        L"Power Configurator \u2014 Alienware m16 R2",
+        winTitle.c_str(),
         style,
         posX, posY,
         winW, winH,
@@ -1277,15 +1303,20 @@ void UI::CreateControls() {
         L.rSliderGpu.left, L.rSliderGpu.top,
         L.rSliderGpu.right - L.rSliderGpu.left, L.rSliderGpu.bottom - L.rSliderGpu.top,
         m_hwnd, reinterpret_cast<HMENU>(IDC_SLIDER_GPU), m_hInstance, nullptr);
-    int maxGpuW = 135;
+    int minGpuW = 35;
+    int maxGpuW = 140;
     if (m_gpuMgr && m_gpuMgr->IsAvailable()) {
-        unsigned int limitMw = 0;
-        if (m_gpuMgr->GetPowerLimitMw(&limitMw) && limitMw > 0) {
+        unsigned int minMw = 0, maxMw = 0, limitMw = 0;
+        if (m_gpuMgr->GetPowerLimitConstraintsMw(&minMw, &maxMw) && maxMw >= 35000 && maxMw <= 600000) {
+            minGpuW = (std::max)(25, static_cast<int>(minMw / 1000));
+            maxGpuW = static_cast<int>(maxMw / 1000);
+        } else if (m_gpuMgr->GetPowerLimitMw(&limitMw) && limitMw > 0) {
             maxGpuW = static_cast<int>(limitMw / 1000);
         }
+        if (minGpuW >= maxGpuW) minGpuW = (std::max)(25, maxGpuW / 2);
     }
-    SendMessage(m_sliderGpu, TBM_SETRANGE, TRUE, MAKELPARAM(40, maxGpuW));
-    SendMessage(m_sliderGpu, TBM_SETPOS, TRUE, 80);
+    SendMessage(m_sliderGpu, TBM_SETRANGE, TRUE, MAKELPARAM(minGpuW, maxGpuW));
+    SendMessage(m_sliderGpu, TBM_SETPOS, TRUE, (std::clamp)(80, minGpuW, maxGpuW));
     SetupSlider(m_sliderGpu);
 
     m_lblGpuWatts = CreateWindowExW(0, L"STATIC", L"80 W",
@@ -1873,7 +1904,7 @@ void UI::OnPaint(HDC hdc, const RECT& rcPaint) {
             HGDIOBJ oldTitleFont = SelectObject(memDC, m_fontSmall);
             int maxTitleRight = (L.rBtnPin.left > grabRect.left + ScaleX(30)) ? (L.rBtnPin.left - ScaleX(6)) : (grabRect.right - ScaleX(110));
             RECT titleRect = { dotX + dotSz + ScaleX(7), grabRect.top, maxTitleRight, grabRect.bottom };
-            DrawTextW(memDC, L"ALIENWARE m16 R2", -1, &titleRect,
+            DrawTextW(memDC, m_systemModelUpper.c_str(), -1, &titleRect,
                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
             SelectObject(memDC, oldTitleFont);
         }
@@ -1945,7 +1976,7 @@ void UI::OnPaint(HDC hdc, const RECT& rcPaint) {
             HGDIOBJ of = SelectObject(memDC, m_fontTitle);
             SetTextColor(memDC, tokens.textPrimary);
             RECT rt = L.rBrandTitle;
-            DrawTextW(memDC, L"ALIENWARE m16 R2", -1, &rt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+            DrawTextW(memDC, m_systemModelUpper.c_str(), -1, &rt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
             SelectObject(memDC, m_fontSmall);
             SetTextColor(memDC, tokens.accentPrimary);
@@ -2051,7 +2082,7 @@ void UI::OnPaint(HDC hdc, const RECT& rcPaint) {
         std::wstring gpuClkVal = gpuAwake ? (std::to_wstring(m_cachedMetrics.gpuClockMhz) + L" MHz") : L"0 MHz (Off)";
         std::wstring gpuPwrVal = std::to_wstring(static_cast<int>(std::round(m_cachedMetrics.gpuPowerDrawW))) + L" / " + std::to_wstring(m_currentGpuWatts) + L" W";
         std::wstring gpuMuxVal = GetGpuModeStatusString(m_activeGpuMode);
-        DrawTelemetryCard(memDC, L.rCardGpu, L"NVIDIA RTX dGPU", gpuBadge.c_str(), gpuHero.c_str(),
+        DrawTelemetryCard(memDC, L.rCardGpu, m_gpuCardTitle.c_str(), gpuBadge.c_str(), gpuHero.c_str(),
                           gpuAwake ? static_cast<double>(m_cachedMetrics.gpuUsagePercent) : 0.0, gpuAccent,
                           L"Core Clock", gpuClkVal.c_str(),
                           L"Board Power", gpuPwrVal.c_str(),
@@ -3355,7 +3386,9 @@ void UI::OnRefreshRateAutoChange(bool checked) {
 
     if (checked && m_displayMgr && m_powerMgr) {
         bool onAc = m_powerMgr->IsOnAcPower();
-        int targetRate = onAc ? 240 : 60;
+        int dw = 1920, dh = 1080;
+        m_displayMgr->GetCurrentResolution(&dw, &dh);
+        int targetRate = onAc ? m_displayMgr->GetMaxSupportedRefreshRate(dw, dh) : m_displayMgr->GetMinSupportedRefreshRate(dw, dh);
         m_displayMgr->ApplyRefreshRateForProfile(!onAc, targetRate);
         int curRate = m_displayMgr->GetCurrentRefreshRate();
         m_cachedMetrics.currentRefreshRateHz = curRate;
@@ -3694,12 +3727,13 @@ void UI::UpdateProfileToggle(ProfileType type) {
 
 void UI::UpdateSlidersFromProfile(const ProfileSettings& profile) {
     m_updatingControls = true;
-    int maxGpuW = 135;
+    int minGpuW = 35, maxGpuW = 140;
     if (m_sliderGpu) {
+        minGpuW = static_cast<int>(SendMessage(m_sliderGpu, TBM_GETRANGEMIN, 0, 0));
         maxGpuW = static_cast<int>(SendMessage(m_sliderGpu, TBM_GETRANGEMAX, 0, 0));
     }
     m_currentCpuWatts = (std::clamp)(profile.cpuPl1Watts, 15, 125);
-    m_currentGpuWatts = (std::clamp)(profile.gpuPowerLimitMw / 1000, 40, maxGpuW);
+    m_currentGpuWatts = (std::clamp)(profile.gpuPowerLimitMw / 1000, minGpuW, maxGpuW);
     m_appliedCpuWatts = m_currentCpuWatts;
     m_appliedGpuWatts = m_currentGpuWatts;
 
@@ -4113,9 +4147,9 @@ void UI::LoadSettings() {
             auto& perf = m_powerMgr->GetPerformanceProfileMutable();
 
             if (ReadDword(L"BatteryCpuWatts", val) && val >= 15 && val <= 125) bat.cpuPl1Watts = static_cast<int>(val);
-            if (ReadDword(L"BatteryGpuWatts", val) && val >= 30 && val <= 175) bat.gpuPowerLimitMw = static_cast<int>(val) * 1000;
+            if (ReadDword(L"BatteryGpuWatts", val) && val >= 25 && val <= 600) bat.gpuPowerLimitMw = static_cast<int>(val) * 1000;
             if (ReadDword(L"PerfCpuWatts", val)    && val >= 15 && val <= 125) perf.cpuPl1Watts = static_cast<int>(val);
-            if (ReadDword(L"PerfGpuWatts", val)    && val >= 30 && val <= 175) perf.gpuPowerLimitMw = static_cast<int>(val) * 1000;
+            if (ReadDword(L"PerfGpuWatts", val)    && val >= 25 && val <= 600) perf.gpuPowerLimitMw = static_cast<int>(val) * 1000;
 
             if (ReadDword(L"AutoRefresh", val)) {
                 bool autoRef = (val != 0);
@@ -4252,7 +4286,8 @@ void UI::CreateTrayIcon() {
     m_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     m_nid.uCallbackMessage = WM_TRAYICON;
     m_nid.hIcon = m_appIconSmall ? m_appIconSmall : LoadIcon(nullptr, IDI_APPLICATION);
-    StringCchCopyW(m_nid.szTip, ARRAYSIZE(m_nid.szTip), L"Power Configurator \u2014 Alienware m16 R2");
+    std::wstring tip = L"Power Configurator \u2014 " + m_systemModelName;
+    StringCchCopyW(m_nid.szTip, ARRAYSIZE(m_nid.szTip), tip.c_str());
     Shell_NotifyIcon(NIM_ADD, &m_nid);
 }
 

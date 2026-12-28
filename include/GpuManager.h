@@ -13,6 +13,7 @@ public:
     // Power limit control
     bool SetPowerLimitMw(unsigned int powerLimitMw);
     bool GetPowerLimitMw(unsigned int* powerLimitMw) const;
+    bool GetPowerLimitConstraintsMw(unsigned int* minLimitMw, unsigned int* maxLimitMw) const;
 
     // Monitoring
     bool UpdateMetrics(SystemMetrics& metrics);
@@ -20,6 +21,7 @@ public:
 
     // Device info
     std::string GetDeviceName() const { return m_deviceName; }
+    std::wstring GetShortDeviceTitle() const;
 
 private:
     void Log(const std::wstring& msg);
@@ -36,6 +38,7 @@ private:
     using NvmlDeviceGetClockInfoFn = nvmlReturn_t (*)(nvmlDevice_t, nvmlClockType_t, unsigned int*);
     using NvmlDeviceGetPowerUsageFn = nvmlReturn_t (*)(nvmlDevice_t, unsigned int*);
     using NvmlDeviceGetPowerManagementLimitFn = nvmlReturn_t (*)(nvmlDevice_t, unsigned int*);
+    using NvmlDeviceGetPowerManagementLimitConstraintsFn = nvmlReturn_t (*)(nvmlDevice_t, unsigned int*, unsigned int*);
     using NvmlDeviceSetPowerManagementLimitFn = nvmlReturn_t (*)(nvmlDevice_t, unsigned int);
     using NvmlDeviceGetUtilizationRatesFn = nvmlReturn_t (*)(nvmlDevice_t, nvmlUtilization_t*);
 
@@ -48,6 +51,7 @@ private:
     NvmlDeviceGetClockInfoFn m_nvmlDeviceGetClockInfo = nullptr;
     NvmlDeviceGetPowerUsageFn m_nvmlDeviceGetPowerUsage = nullptr;
     NvmlDeviceGetPowerManagementLimitFn m_nvmlDeviceGetPowerManagementLimit = nullptr;
+    NvmlDeviceGetPowerManagementLimitConstraintsFn m_nvmlDeviceGetPowerManagementLimitConstraints = nullptr;
     NvmlDeviceSetPowerManagementLimitFn m_nvmlDeviceSetPowerManagementLimit = nullptr;
     NvmlDeviceGetUtilizationRatesFn m_nvmlDeviceGetUtilizationRates = nullptr;
 #endif
